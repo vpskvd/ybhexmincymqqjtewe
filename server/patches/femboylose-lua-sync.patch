@@ -1,0 +1,334 @@
+diff --git a/server/rust-server/src/main.rs b/server/rust-server/src/main.rs
+index 5d45efb..5acc16f 100644
+--- a/server/rust-server/src/main.rs
++++ b/server/rust-server/src/main.rs
+@@ -92,6 +92,10 @@ async fn main() {
+         tracing::info!("found {} new file(s)", added.len());
+     }
+ 
++    if let Err(error) = storage.sync_script_edits().await {
++        tracing::warn!("script revision scan at startup: {error}");
++    }
++
+     handle_boot_config_arg(&storage).await;
+ 
+     let raw_module = load_raw_module_arg().expect("failed to load raw module override");
+@@ -157,6 +161,7 @@ async fn main() {
+ 
+     let shutdown_watch = state.shutdown_tx.subscribe();
+     tokio::spawn(watch_content_dirs(state.clone(), shutdown_watch));
++    tokio::spawn(watch_script_edits(state.clone(), state.shutdown_tx.subscribe()));
+ 
+     boot_servers(state).await;
+ }
+@@ -441,10 +446,13 @@ async fn watch_content_dirs(state: AppState, mut shutdown_rx: watch::Receiver<bo
+                     send_live_insert(&state, entry, &username, None).await;
+                 }
+ 
+-                // Send UpdateEntry for modified existing files (skip Language live push,
+-                // but refresh language_translations in memory when edited on disk).
++                // Lua edits use the independent content scan. Language edits
++                // refresh in-memory translations without a live push.
+                 for path in &paths {
+                     if let Some((entry_id, entry_type, name, _ext)) = parse_watched_file(path) {
++                        if entry_type == crate::response::entry_type_id_from_name("Script") {
++                            continue;
++                        }
+                         let log = state.storage.log_entries().await;
+                         if let Some(entry) = log.iter().find(|e| {
+                             e.entry_id == entry_id
+@@ -501,6 +509,105 @@ async fn watch_content_dirs(state: AppState, mut shutdown_rx: watch::Receiver<bo
+     }
+ }
+ 
++async fn watch_script_edits(state: AppState, mut shutdown: watch::Receiver<bool>) {
++    let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
++    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++    loop {
++        tokio::select! {
++            _ = timer.tick() => {
++                if let Err(error) = publish_script_edits(&state).await {
++                    tracing::warn!("script revision scan: {error}");
++                }
++            }
++            _ = shutdown.changed() => break,
++        }
++    }
++}
++
++async fn publish_script_edits(state: &AppState) -> anyhow::Result<()> {
++    let entry_type = crate::response::entry_type_id_from_name("Script");
++    for (id, content) in state.storage.sync_script_edits().await? {
++        let reply = crate::response::build_live_update_reply(id as u32, entry_type, &content)?;
++        let live = state.live_replies.read().await;
++        let delivered = live
++            .values()
++            .flat_map(|connections| connections.values())
++            .filter(|sender| sender.send(reply.clone()).is_ok())
++            .count();
++        tracing::info!("updated script #{id}; queued for {delivered} connection(s)");
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod script_sync_tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn watcher_persists_external_edits_and_sends_only_changed_scripts() {
++        let root = std::env::temp_dir().join(format!("femboylose_script_sync_{}", Uuid::new_v4()));
++        let storage = Storage::load_or_init(root.clone(), &[]).await.unwrap();
++        let author = storage.username().await;
++        let timestamp = crate::storage::util::unix_timestamp();
++        let original = storage
++            .create_entry("Script", &author, "эксперимент", timestamp, String::new(), "return 1")
++            .await
++            .unwrap();
++        let other = storage
++            .create_entry("Script", &author, "other", timestamp, String::new(), "return 2")
++            .await
++            .unwrap();
++        let (sender, mut receiver) = mpsc::unbounded_channel();
++        let (shutdown_tx, shutdown_rx) = watch::channel(false);
++        let state = AppState {
++            storage: storage.clone(),
++            base_module: BaseModuleData {
++                name: String::new(),
++                version: 0,
++                author: String::new(),
++                checksum: 0,
++                buffer_capacity: 0,
++                enabled: 0,
++                skin_data_msgpack: Vec::new(),
++                languages_json: serde_json::Value::Null,
++            },
++            raw_module: None,
++            live_replies: Arc::new(RwLock::new(HashMap::from([(
++                String::from("test"),
++                HashMap::from([(Uuid::new_v4(), sender)]),
++            )]))),
++            shutdown_tx,
++            language_translations: Arc::new(RwLock::new(IndexMap::new())),
++            has_connections: Arc::new(std::sync::atomic::AtomicBool::new(true)),
++            last_internal_write_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
++        };
++        let watch_task = tokio::spawn(watch_script_edits(state.clone(), shutdown_rx));
++        let path = root.join("scripts").join(format!("{}_эксперимент.lua", original.entry_id));
++        let temp = path.with_extension("tmp");
++        for value in ["return 3", "return 4"] {
++            state.mark_internal_write();
++            storage.write_entry_content(other.entry_id, "return 5").await.unwrap();
++            tokio::fs::write(&temp, value).await.unwrap();
++            tokio::fs::rename(&temp, &path).await.unwrap();
++            let received = tokio::time::timeout(std::time::Duration::from_secs(4), receiver.recv())
++                .await
++                .unwrap()
++                .unwrap();
++            let expected = crate::response::build_live_update_reply(original.entry_id as u32, 1, value)
++                .unwrap();
++            assert_eq!(received, expected);
++        }
++        let reopened = Storage::load_or_init(root.clone(), &[]).await.unwrap();
++        assert!(reopened.get_log_entry(original.entry_id).await.unwrap().timestamp >= timestamp + 2);
++        assert_eq!(reopened.get_log_entry(other.entry_id).await.unwrap().timestamp, timestamp);
++        publish_script_edits(&state).await.unwrap();
++        assert!(receiver.try_recv().is_err());
++        state.shutdown_tx.send(true).unwrap();
++        watch_task.await.unwrap();
++        tokio::fs::remove_dir_all(root).await.unwrap();
++    }
++}
++
+ async fn send_live_insert(
+     state: &AppState,
+     entry: &storage::LogEntryData,
+diff --git a/server/rust-server/src/storage/mod.rs b/server/rust-server/src/storage/mod.rs
+index 6b09d7f..b4cab51 100644
+--- a/server/rust-server/src/storage/mod.rs
++++ b/server/rust-server/src/storage/mod.rs
+@@ -1,5 +1,6 @@
+ mod files;
+ mod scan;
++mod scripts;
+ mod trash;
+ pub mod types;
+ pub mod util;
+@@ -75,6 +76,7 @@ impl Storage {
+             log: Vec::new(),
+             serial: String::new(),
+             created_at: util::now_iso(),
++            script_contents: Default::default(),
+         };
+ 
+         if state_path.exists() {
+@@ -262,6 +264,9 @@ impl Storage {
+             s.next_entry_id = entry_id;
+             return Err(e);
+         }
++        if entry_type == "Script" {
++            s.script_contents.insert(entry_id, content.to_owned());
++        }
+         Ok(entry)
+     }
+ 
+@@ -336,17 +341,17 @@ impl Storage {
+     }
+ 
+     pub async fn write_entry_content(&self, entry_id: i32, content: &str) -> Result<()> {
+-        let path = {
+-            let s = self.inner.read().await;
+-            s.log
+-                .iter()
+-                .find(|e| e.entry_id == entry_id)
+-                .map(|e| Self::entry_path(&self.root, entry_id, &e.entry_type, &e.name))
+-        };
+-        let Some(path) = path else {
++        let mut s = self.inner.write().await;
++        let Some(entry) = s.log.iter().find(|e| e.entry_id == entry_id) else {
+             anyhow::bail!("no log entry for entry_id {entry_id}")
+         };
+-        util::atomic_write_bytes(&path, content.as_bytes()).await
++        let path = Self::entry_path(&self.root, entry_id, &entry.entry_type, &entry.name);
++        let is_script = entry.entry_type == "Script" && entry.deleted_at.is_none();
++        util::atomic_write_bytes(&path, content.as_bytes()).await?;
++        if is_script {
++            s.script_contents.insert(entry_id, content.to_owned());
++        }
++        Ok(())
+     }
+ 
+     pub async fn get_script_by_name(&self, name: &str) -> Result<Option<ScriptRow>> {
+diff --git a/server/rust-server/src/storage/scripts.rs b/server/rust-server/src/storage/scripts.rs
+new file mode 100644
+index 0000000..fbaa5b4
+--- /dev/null
++++ b/server/rust-server/src/storage/scripts.rs
+@@ -0,0 +1,108 @@
++use std::collections::HashSet;
++use std::io::ErrorKind;
++use std::time::UNIX_EPOCH;
++
++use anyhow::Result;
++
++use super::{Storage, util};
++
++impl Storage {
++    /// Return the edited scripts only after their revisions are committed.
++    pub async fn sync_script_edits(&self) -> Result<Vec<(i32, String)>> {
++        let mut state = self.inner.write().await;
++        let mut active = HashSet::new();
++        let mut baselines = Vec::new();
++        let mut changes = Vec::new();
++        let now = util::unix_timestamp();
++
++        for (index, entry) in state.log.iter().enumerate() {
++            if entry.entry_type != "Script" || entry.deleted_at.is_some() {
++                continue;
++            }
++            active.insert(entry.entry_id);
++            let path = Self::entry_path(&self.root, entry.entry_id, &entry.entry_type, &entry.name);
++            let content = match tokio::fs::read_to_string(&path).await {
++                Ok(content) => content,
++                Err(error) if error.kind() == ErrorKind::NotFound => continue,
++                Err(error) => {
++                    tracing::warn!("script #{} not readable: {error}", entry.entry_id);
++                    continue;
++                }
++            };
++
++            match state.script_contents.get(&entry.entry_id) {
++                Some(previous) if previous == &content => continue,
++                Some(_) => {}
++                None => {
++                    let disk_timestamp = tokio::fs::metadata(&path)
++                        .await
++                        .and_then(|metadata| metadata.modified())
++                        .ok()
++                        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
++                        .and_then(|elapsed| i32::try_from(elapsed.as_secs()).ok());
++                    if !disk_timestamp.is_some_and(|timestamp| timestamp > entry.timestamp) {
++                        baselines.push((entry.entry_id, content));
++                        continue;
++                    }
++                }
++            }
++
++            changes.push((index, entry.entry_id, entry.timestamp, content));
++        }
++
++        for (index, _, previous_timestamp, _) in &changes {
++            state.log[*index].timestamp = now.max(previous_timestamp.saturating_add(1));
++        }
++        if !changes.is_empty()
++            && let Err(error) = self.persist(&state).await
++        {
++            for (index, _, previous_timestamp, _) in changes {
++                state.log[index].timestamp = previous_timestamp;
++            }
++            return Err(error);
++        }
++
++        state.script_contents.retain(|id, _| active.contains(id));
++        state.script_contents.extend(baselines);
++        Ok(changes
++            .into_iter()
++            .map(|(_, id, _, content)| {
++                state.script_contents.insert(id, content.clone());
++                (id, content)
++            })
++            .collect())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[tokio::test]
++    async fn failed_state_write_retries_without_losing_the_edit() {
++        let root = std::env::temp_dir().join(format!("femboylose_sync_retry_{}", uuid::Uuid::new_v4()));
++        let storage = Storage::load_or_init(root.clone(), &[]).await.unwrap();
++        let entry = storage
++            .create_entry("Script", "test", "edit", util::unix_timestamp(), String::new(), "return 1")
++            .await
++            .unwrap();
++        let script_path = root.join("scripts").join(format!("{}_edit.lua", entry.entry_id));
++        tokio::fs::write(&script_path, "return 2").await.unwrap();
++
++        let state_path = root.join("state.json");
++        let saved_state = root.join("state-before-test.json");
++        tokio::fs::rename(&state_path, &saved_state).await.unwrap();
++        tokio::fs::create_dir(&state_path).await.unwrap();
++        assert!(storage.sync_script_edits().await.is_err());
++        assert_eq!(storage.get_log_entry(entry.entry_id).await.unwrap().timestamp, entry.timestamp);
++
++        tokio::fs::remove_dir(&state_path).await.unwrap();
++        tokio::fs::rename(&saved_state, &state_path).await.unwrap();
++        assert_eq!(
++            storage.sync_script_edits().await.unwrap(),
++            vec![(entry.entry_id, "return 2".to_owned())],
++        );
++        assert!(storage.sync_script_edits().await.unwrap().is_empty());
++        tokio::fs::remove_dir_all(root).await.unwrap();
++    }
++}
+diff --git a/server/rust-server/src/storage/types.rs b/server/rust-server/src/storage/types.rs
+index 1789ffa..9e387c8 100644
+--- a/server/rust-server/src/storage/types.rs
++++ b/server/rust-server/src/storage/types.rs
+@@ -1,3 +1,5 @@
++use std::collections::HashMap;
++
+ use serde::{Deserialize, Serialize};
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -15,6 +17,8 @@ pub(crate) struct StateData {
+     pub log: Vec<LogEntryData>,
+     pub serial: String,
+     pub created_at: String,
++    #[serde(skip)]
++    pub(super) script_contents: HashMap<i32, String>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
