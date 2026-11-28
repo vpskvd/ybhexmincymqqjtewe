@@ -49,7 +49,14 @@ async fn create_link(link: &Path, target: &Path) -> Result<(), LauncherError> {
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
         let link = link.to_owned();
-        let target = target.to_owned();
+        // canonicalize() returns Win32 verbatim paths. Windows PowerShell 5
+        // New-Item can create an invalid junction when given that spelling.
+        let text = target.to_str().ok_or_else(|| LauncherError::Validation("cloud path is not valid Unicode".into()))?;
+        let target = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            std::path::PathBuf::from(format!(r"\\{unc}"))
+        } else {
+            std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
+        };
         tokio::task::spawn_blocking(move || {
             let powershell = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
                 .join("System32/WindowsPowerShell/v1.0/powershell.exe");
@@ -60,6 +67,13 @@ async fn create_link(link: &Path, target: &Path) -> Result<(), LauncherError> {
                 .creation_flags(0x08000000).output()?;
             if !output.status.success() {
                 return Err(LauncherError::Io(format!("could not link {} to {}: {}", link.display(), target.display(), String::from_utf8_lossy(&output.stderr))));
+            }
+            let verified = std::fs::canonicalize(&link)
+                .and_then(|linked| std::fs::canonicalize(&target).map(|target| linked == target));
+            if !matches!(verified, Ok(true)) {
+                // Remove the junction itself, never its destination contents.
+                std::fs::remove_dir(&link)?;
+                return Err(LauncherError::Validation(format!("cloud junction target verification failed: {verified:?}")));
             }
             Ok(())
         }).await.map_err(|error| LauncherError::System(error.to_string()))??;
