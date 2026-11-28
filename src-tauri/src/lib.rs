@@ -12,6 +12,8 @@ mod http_cache;
 mod channel;
 mod startup;
 mod lua_env;
+mod helper_process;
+mod cloud_link;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

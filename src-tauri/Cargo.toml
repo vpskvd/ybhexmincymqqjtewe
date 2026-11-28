@@ -1,6 +1,6 @@
 [package]
 name = "neverlosetauriofficial"
-version = "1.3.9"
+version = "1.3.10"
 description = "A Tauri App"
 authors = ["el patron inc."]
 edition = "2021"

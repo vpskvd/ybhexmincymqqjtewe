@@ -36,6 +36,7 @@ Thumbs.db
 # Local backups, private credentials and packaged output
 .backups/
 .local/
+.diagnostics/
 dist/
 .vs/
 src-tauri/certs/*.pem

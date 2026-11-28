@@ -296,6 +296,8 @@ pub async fn download_and_launch_version(
     }
 
     crate::prerequisites::ensure_helper_runtime("x64").await?;
+    // The server is x64, but injector.exe and neverlose.dll are x86.
+    crate::prerequisites::ensure_helper_runtime("x86").await?;
     ensure_local_certificates(&install_dir).await?;
     let client = github_client()?;
     let release = fetch_release_by_tag(&client, GITHUB_RELEASE_BY_TAG_URL, &tag).await?;
@@ -340,14 +342,35 @@ pub async fn download_and_launch_version(
         .map_err(|error| LauncherError::Io(format!("failed to create {}: {error}", cloud_dir.display())))?;
 
     state::refresh_lua_revisions(&cloud_dir).await?;
-    spawn_server_hidden(
+    crate::cloud_link::prepare(&install_dir, &cloud_dir).await?;
+    let mut server = spawn_server_hidden(
         &install_dir.join("neverlose-server.exe"),
         &install_dir,
         &cloud_dir,
         config_id,
     )?;
 
-    spawn_injector_headless(&install_dir.join("injector.exe"), &install_dir, &cloud_dir, headless_choice, game_dir)?;
+    if let Err(error) = crate::helper_process::wait_for_server(&mut server, &install_dir).await {
+        let _ = server.kill();
+        let _ = server.wait();
+        return Err(error);
+    }
+
+    let mut injector = match spawn_injector_headless(&install_dir.join("injector.exe"), &install_dir, &cloud_dir, headless_choice, game_dir) {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = server.kill();
+            let _ = server.wait();
+            return Err(error);
+        }
+    };
+    if let Err(error) = crate::helper_process::wait_for_injector(&mut injector, &mut server, &install_dir).await {
+        let _ = injector.kill();
+        let _ = injector.wait();
+        let _ = server.kill();
+        let _ = server.wait();
+        return Err(error);
+    }
     let _ = theme::record_game_launch("csgo").await;
 
     Ok(())
@@ -533,7 +556,7 @@ fn spawn_injector_headless(
     cloud_dir: &Path,
     choice: i32,
     game_dir: Option<PathBuf>,
-) -> Result<(), LauncherError> {
+) -> Result<std::process::Child, LauncherError> {
     let mut command = Command::new(exe);
     command.current_dir(working_dir);
     command.env("NL_CLOUD_PATH", cloud_dir);
@@ -545,9 +568,9 @@ fn spawn_injector_headless(
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW | 0x01000000);
 
+    crate::helper_process::configure_logs(&mut command, working_dir, "injector")?;
     command
         .spawn()
-        .map(|_| ())
         .map_err(|error| LauncherError::System(format!("failed to launch injector: {error}")))
 }
 
@@ -556,10 +579,15 @@ fn spawn_server_hidden(
     working_dir: &Path,
     cloud_dir: &Path,
     config_id: Option<i32>,
-) -> Result<(), LauncherError> {
+) -> Result<std::process::Child, LauncherError> {
     let mut command = Command::new(exe);
     command.current_dir(working_dir);
     command.env("NL_CLOUD_PATH", cloud_dir);
+    // Keep inherited developer overrides from disabling TLS or redirecting keys.
+    command.env("WS_TLS", "true");
+    command.env("TLS_CERT", working_dir.join("certs/cert.pem"));
+    command.env("TLS_KEY", working_dir.join("certs/key.pem"));
+    command.env("RUST_LOG", "info");
     if let Some(config_id) = config_id {
         command.args(["--boot-config", &config_id.to_string()]);
     }
@@ -567,9 +595,9 @@ fn spawn_server_hidden(
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW | 0x01000000);
 
+    crate::helper_process::configure_logs(&mut command, working_dir, "server")?;
     command
         .spawn()
-        .map(|_| ())
         .map_err(|error| LauncherError::System(format!("failed to launch {}: {error}", exe.display())))
 }
 
