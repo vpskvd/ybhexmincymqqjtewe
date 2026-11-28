@@ -2340,6 +2340,7 @@ name = "neverlosetauriofficial"
 version = "1.3.10"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "image",
  "keyvalues-parser",
  "reqwest 0.12.28",

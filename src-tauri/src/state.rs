@@ -60,11 +60,13 @@ pub async fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), LauncherError
 
 async fn read_unlocked(cloud: &Path) -> Result<Value, LauncherError> {
     let path = cloud.join("state.json");
-    let value = match tokio::fs::read(&path).await {
+    let mut value = match tokio::fs::read(&path).await {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
             .map_err(|e| LauncherError::SerdeJson(format!("failed to parse {}: {e}; original file preserved", path.display())))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let value = json!({"username":"Player", "subscription_days":0, "last_loaded_config_id":null, "next_entry_id":1, "log":[], "serial":""});
+            let created_at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let value = json!({"username":"Player", "subscription_days":0, "last_loaded_config_id":null, "next_entry_id":3, "log":[], "serial":"", "created_at":created_at});
             atomic_write(&path, &serde_json::to_vec_pretty(&value)?).await?;
             value
         }
@@ -72,6 +74,19 @@ async fn read_unlocked(cloud: &Path) -> Result<Value, LauncherError> {
     };
     if !value.is_object() {
         return Err(LauncherError::Validation("state.json root must be an object; original file preserved".into()));
+    }
+    // The published v1 server requires created_at: String. Older launcher
+    // defaults omitted it, making the helper panic before opening either port.
+    // Keep the first original and preserve every other field during migration.
+    if value.get("created_at").is_none() {
+        let backup = cloud.join("state.json.before-created-at");
+        if !tokio::fs::try_exists(&backup).await? {
+            atomic_write(&backup, &tokio::fs::read(&path).await?).await?;
+        }
+        let created = tokio::fs::metadata(&path).await?.created().unwrap_or_else(|_| std::time::SystemTime::now());
+        value["created_at"] = json!(chrono::DateTime::<chrono::Utc>::from(created)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        atomic_write(&path, &serde_json::to_vec_pretty(&value)?).await?;
     }
     Ok(value)
 }
@@ -160,6 +175,49 @@ mod tests {
         assert_eq!(resolved.parent(), Some(root.as_path()));
         assert!(resolved.file_name().unwrap().to_string_lossy().starts_with(&format!("nl-state-test-{}-", std::process::id())));
         tokio::fs::remove_dir_all(resolved).await.unwrap();
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ServerState {
+        username: String,
+        next_entry_id: i32,
+        log: Vec<serde_json::Value>,
+        serial: String,
+        created_at: String,
+    }
+
+    #[test]
+    fn fresh_state_is_compatible_with_required_server_fields() {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            let dir = temp_dir();
+            let state: ServerState = serde_json::from_value(read(&dir).await.unwrap()).unwrap();
+            assert_eq!(state.username, "Player");
+            assert_eq!(state.next_entry_id, 3);
+            assert!(state.log.is_empty());
+            assert!(state.serial.is_empty());
+            chrono::DateTime::parse_from_rfc3339(&state.created_at).unwrap();
+            remove_test_dir(&dir).await;
+        });
+    }
+
+    #[test]
+    fn old_launcher_state_is_repaired_without_losing_user_data() {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            let dir = temp_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            let original = json!({"username":"Existing", "next_entry_id":51, "log":[], "serial":"", "custom":{"keep":true}});
+            let bytes = serde_json::to_vec(&original).unwrap();
+            std::fs::write(dir.join("state.json"), &bytes).unwrap();
+            let mut repaired = read(&dir).await.unwrap();
+            let created = repaired.as_object_mut().unwrap().remove("created_at").unwrap();
+            chrono::DateTime::parse_from_rfc3339(created.as_str().unwrap()).unwrap();
+            assert_eq!(repaired, original);
+            assert_eq!(std::fs::read(dir.join("state.json.before-created-at")).unwrap(), bytes);
+            let second = read(&dir).await.unwrap();
+            assert_eq!(second["created_at"], created);
+            assert_eq!(std::fs::read(dir.join("state.json.before-created-at")).unwrap(), bytes);
+            remove_test_dir(&dir).await;
+        });
     }
 
     #[test]

@@ -50,6 +50,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 sha2 = "0.10"
 thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 keyvalues-parser = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 tokio = { version = "1", features = ["fs", "io-util", "sync", "rt", "time"] }
