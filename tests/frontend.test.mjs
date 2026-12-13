@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { errorMessage, parseSubscriptionDays, remainingSubscriptionDays, formatLastLaunch } from '../src/lib/preferences.ts';
+import { errorMessage, parseSubscriptionDays, remainingSubscriptionDays, subscriptionInputValue, formatLastLaunch } from '../src/lib/preferences.ts';
 import { withProgress } from '../src/lib/progress.ts';
 import { canOpenGame, emptyChannel, friendlyFailure, usesChannelRelease } from '../src/lib/channel.ts';
 
@@ -72,6 +72,15 @@ test('subscription countdown survives closed launcher and preserves expired stat
   expect(remainingSubscriptionDays(end, end)).toBe(0);
   expect(remainingSubscriptionDays(end, end + 86400)).toBe(0);
   expect(remainingSubscriptionDays(null, end)).toBe(0);
+});
+
+test('lifetime and expired labels leave the subscription input empty', () => {
+  expect(subscriptionInputValue(null, 1000)).toBe('');
+  expect(subscriptionInputValue(900, 1000)).toBe('');
+  expect(subscriptionInputValue(1000, 1000)).toBe('');
+  expect(subscriptionInputValue(1001, 1000)).toBe('1');
+  expect(subscriptionInputValue(1000 + 7 * 86400, 1000)).toBe('7');
+  expect(parseSubscriptionDays(subscriptionInputValue(null, 1000) + '14')).toBe(14);
 });
 
 test('Last launch advances with the clock and handles missing or future values', () => {

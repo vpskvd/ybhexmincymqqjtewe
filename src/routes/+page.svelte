@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { errorMessage, parseSubscriptionDays, remainingSubscriptionDays, formatLastLaunch } from '$lib/preferences';
+  import { errorMessage, parseSubscriptionDays, remainingSubscriptionDays, subscriptionInputValue, formatLastLaunch } from '$lib/preferences';
   import { withProgress } from '$lib/progress';
   import { isLauncherTheme, launcherThemes, themeStyle, type LauncherThemeName } from '$lib/themes';
   import { emptyChannel, canOpenGame, friendlyFailure, usesChannelRelease, type ChannelDocument } from '$lib/channel';
@@ -76,22 +76,24 @@
   let profileError = $state('');
   let username = $state('Player');
   let profileNameInput = $state('');
+  let profileNameDirty = $state(false);
   let subscriptionDays = $state(0);
   let subscriptionExpiresAt = $state<number | null>(null);
   let subscriptionDirty = $state(false);
   let subscriptionEditRevision = 0;
   let savedSubscriptionRevision = 0;
   let reducedMotion = $state(false);
-  let subscriptionDaysInput = $state('lifetime');
+  let subscriptionDaysInput = $state('');
   let subscriptionExpiry = $state('lifetime');
   let avatarDataUrl = $state('');
   let savedAvatarDataUrl = '';
   let avatarSaving = $state(false);
   let avatarError = $state('');
   let avatarRevision = 0;
-  let savedAvatarRevision = 0;
   let avatarWork: Promise<void> = Promise.resolve();
   let avatarInput = $state<HTMLInputElement | null>(null);
+  let settingsRefreshPending = false;
+  let settingsDisposed = false;
   let configs = $state<ConfigEntry[]>([]);
   let selectedConfigId = $state<number | null>(null);
 
@@ -245,6 +247,7 @@
   }
 
   onMount(() => {
+    settingsDisposed = false;
     const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
     const updateMotionPreference = () => { reducedMotion = motionPreference.matches; };
     updateMotionPreference();
@@ -333,12 +336,22 @@
     const timeTicker = window.setInterval(() => {
       currentTimestamp = Math.floor(Date.now() / 1000);
     }, 15000);
+    const refreshProfile = () => {
+      if (document.visibilityState === 'visible') void refreshSettings();
+    };
+    const profileTicker = window.setInterval(refreshProfile, 2000);
+    window.addEventListener('focus', refreshProfile);
+    document.addEventListener('visibilitychange', refreshProfile);
 
     return () => {
       disposed = true;
+      settingsDisposed = true;
       unlistenSession?.();
       motionPreference.removeEventListener('change', updateMotionPreference);
       window.clearInterval(timeTicker);
+      window.clearInterval(profileTicker);
+      window.removeEventListener('focus', refreshProfile);
+      document.removeEventListener('visibilitychange', refreshProfile);
       window.clearTimeout(bootTimer);
       window.clearTimeout(closeTimer);
       window.clearTimeout(detailsCloseTimer);
@@ -440,21 +453,50 @@
     }
   }
 
-  function applyLauncherSettings(settings: LauncherSettings) {
+  async function refreshSettings() {
+    if (!usesLauncherBackend() || settingsPending || settingsRefreshPending || profileSaving || avatarSaving || launchPending) return;
+    settingsRefreshPending = true;
+    const revision = saveRevision;
+    const imageRevision = avatarRevision;
+    try {
+      const settings = await invoke<LauncherSettings>('load_launcher_settings');
+      if (!settingsDisposed && revision === saveRevision && imageRevision === avatarRevision && !profileSaving && !avatarSaving) {
+        applyLauncherSettings(settings, true);
+      }
+    } catch (error) {
+      if (!settingsDisposed && !profileSaving && !avatarSaving) profileError = errorMessage(error);
+    } finally {
+      settingsRefreshPending = false;
+    }
+  }
+
+  function applyLauncherSettings(settings: LauncherSettings, preserveEdits = false) {
+    const editingName = preserveEdits && (profileNameDirty
+      || document.activeElement?.matches('.profile-name-card input'));
+    const editingDays = preserveEdits && (subscriptionDirty || document.activeElement?.matches('.days-pill-input'));
     currentTimestamp = Math.floor(Date.now() / 1000);
     username = settings.username || 'Player';
-    profileNameInput = username;
-    subscriptionDays = settings.subscription_days ?? 0;
+    if (!editingName) {
+      profileNameInput = username;
+      profileNameDirty = false;
+    }
     subscriptionExpiresAt = settings.subscription_expires_at;
-    subscriptionDirty = false;
-    profileError = settings.profile_sync_error ?? '';
-    savedDays = subscriptionDays;
-    subscriptionDaysInput = subscriptionExpiresAt === null ? 'lifetime' : settings.subscription_expired ? 'expired' : String(subscriptionDays);
+    if (!editingName && !editingDays) profileError = settings.profile_sync_error ?? '';
+    savedDays = settings.subscription_days ?? 0;
+    if (!editingDays) {
+      subscriptionDays = savedDays;
+      subscriptionDaysInput = subscriptionInputValue(subscriptionExpiresAt, currentTimestamp);
+      subscriptionDirty = false;
+    }
     subscriptionExpiry = settings.subscription_expiry ?? (subscriptionDays === 0 ? 'lifetime' : `${subscriptionDays} days`);
-    if (savedAvatarRevision === 0) savedAvatarDataUrl = settings.avatar_data_url ?? '';
-    if (savedAvatarRevision === 0 && !avatarSaving) avatarDataUrl = savedAvatarDataUrl;
+    if (!avatarSaving) {
+      savedAvatarDataUrl = settings.avatar_data_url ?? '';
+      avatarDataUrl = savedAvatarDataUrl;
+    }
     configs = settings.configs;
-    selectedConfigId = settings.selected_config_id ?? settings.configs[0]?.entry_id ?? null;
+    if (!preserveEdits || !configs.some((config) => config.entry_id === selectedConfigId)) {
+      selectedConfigId = settings.selected_config_id ?? settings.configs[0]?.entry_id ?? null;
+    }
     lastLaunchCs2 = settings.last_launch_cs2 ?? null;
     lastLaunchCsgo = settings.last_launch_csgo ?? null;
   }
@@ -610,9 +652,10 @@
     currentTimestamp = Math.floor(Date.now() / 1000);
     if (!profileSaving && !profileError) {
       profileNameInput = username;
+      profileNameDirty = false;
       subscriptionDays = remainingDays;
       savedDays = remainingDays;
-      subscriptionDaysInput = subscriptionExpiresAt === null ? 'lifetime' : subscriptionExpired ? 'expired' : String(remainingDays);
+      subscriptionDaysInput = subscriptionInputValue(subscriptionExpiresAt, currentTimestamp);
       subscriptionDirty = false;
     }
     branchOpen = false;
@@ -648,7 +691,6 @@
           ? await invoke<LauncherSettings>('save_launcher_avatar', { avatarBytes: Array.from(rounded.bytes) })
           : null;
         savedAvatarDataUrl = settings?.avatar_data_url ?? rounded.dataUrl;
-        savedAvatarRevision = revision;
         if (revision === avatarRevision) {
           avatarDataUrl = savedAvatarDataUrl;
           avatarError = settings?.profile_sync_error ? 'Photo saved. CS2 sync: ' + settings.profile_sync_error : '';
@@ -669,7 +711,8 @@
 
   function cancelProfileEdit() {
     profileNameInput = username;
-    subscriptionDaysInput = subscriptionExpiresAt === null ? 'lifetime' : subscriptionExpired ? 'expired' : String(remainingDays);
+    profileNameDirty = false;
+    subscriptionDaysInput = subscriptionInputValue(subscriptionExpiresAt, currentTimestamp);
     subscriptionDirty = false;
     profileError = '';
   }
@@ -731,6 +774,7 @@
   async function persistPreferences() {
     if (settingsPending) return;
     const nextUsername = profileNameInput.trim();
+    const nameToApply = profileNameDirty && nextUsername !== username ? nextUsername : null;
     const submittedDaysInput = subscriptionDaysInput;
     const subscriptionRevision = subscriptionEditRevision;
     let saveDays: number | null;
@@ -743,7 +787,11 @@
     }
     if (pendingPreferences?.username === nextUsername && pendingPreferences.days === saveDays
       && pendingPreferences.subscriptionRevision === subscriptionRevision) return;
-    if (!pendingPreferences && nextUsername === username && saveDays === null) return;
+    if (!pendingPreferences && nameToApply === null && saveDays === null) {
+      profileNameInput = username;
+      profileNameDirty = false;
+      return;
+    }
     const revision = ++saveRevision;
     pendingPreferences = { username: nextUsername, days: saveDays, subscriptionRevision };
     profileSaving = true;
@@ -753,7 +801,7 @@
         const daysToApply = subscriptionRevision > savedSubscriptionRevision ? saveDays : null;
         if (usesLauncherBackend()) {
           const settings = await invoke<LauncherSettings>('save_launcher_preferences', {
-            username: nextUsername, days: daysToApply, avatarBytes: null
+            username: nameToApply, days: daysToApply, avatarBytes: null
           });
           username = settings.username;
           savedDays = settings.subscription_days;
@@ -768,10 +816,13 @@
         if (revision === saveRevision) {
           currentTimestamp = Math.floor(Date.now() / 1000);
           // Preserve edits made while the request was in flight.
-          if (profileNameInput.trim() === nextUsername) profileNameInput = username;
+          if (profileNameInput.trim() === nextUsername) {
+            profileNameInput = username;
+            profileNameDirty = false;
+          }
           if (!subscriptionDirty || savedSubscriptionRevision === subscriptionEditRevision) {
             subscriptionDays = savedDays;
-            subscriptionDaysInput = subscriptionExpiresAt === null ? 'lifetime' : savedDays === 0 ? 'expired' : String(savedDays);
+            subscriptionDaysInput = subscriptionInputValue(subscriptionExpiresAt, currentTimestamp);
             subscriptionDirty = false;
             subscriptionExpiry = subscriptionExpiresAt === null ? 'lifetime' : savedDays === 0 ? 'expired' : String(savedDays) + ' days';
           }
@@ -802,6 +853,7 @@
     if (event.key === 'Escape') {
       event.preventDefault();
       profileNameInput = username;
+      profileNameDirty = false;
       profileError = '';
     }
   }
@@ -828,7 +880,7 @@
       void saveSubscriptionDays();
     } else if (event.key === 'Escape') {
       event.preventDefault();
-      subscriptionDaysInput = subscriptionExpiresAt === null ? 'lifetime' : subscriptionExpired ? 'expired' : String(remainingDays);
+      subscriptionDaysInput = subscriptionInputValue(subscriptionExpiresAt, currentTimestamp);
       subscriptionDirty = false;
       profileError = '';
     }
@@ -1120,6 +1172,7 @@
               spellcheck="false"
               aria-label="Profile name"
               disabled={settingsPending}
+              oninput={() => { profileNameDirty = true; }}
               onblur={saveProfileName}
               onkeydown={handleProfileNameKeydown}
             />
@@ -1132,6 +1185,8 @@
                 class="days-pill-input"
                 type="text"
                 bind:value={subscriptionDaysInput}
+                placeholder={subscriptionExpired ? 'Expired' : 'Lifetime'}
+                inputmode="numeric"
                 spellcheck="false"
                 aria-label="Subscription days"
                 disabled={settingsPending}
@@ -1648,8 +1703,13 @@
   }
 
   .days-pill-input {
-    @apply h-[26px] w-[90px] box-border rounded-[5px] border border-[var(--nl-border)] bg-[var(--nl-frame-bg)] px-2 py-0 text-center text-[13px] font-normal text-[var(--nl-text)] outline-none transition-[border-color,background-color,color] duration-[220ms];
+    @apply h-[26px] w-[90px] box-border rounded-[5px] border border-[var(--nl-border)] bg-[var(--nl-frame-bg)] px-2 py-0 text-center text-[13px] font-normal text-[var(--nl-text)] outline-none;
     line-height: 24px;
+  }
+
+  .days-pill-input::placeholder {
+    color: var(--nl-text);
+    opacity: 0.45;
   }
 
   .days-pill-input:hover,

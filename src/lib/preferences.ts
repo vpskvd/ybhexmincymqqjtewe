@@ -19,6 +19,11 @@ export function remainingSubscriptionDays(expiresAt: number | null, now: number)
   return expiresAt === null ? 0 : Math.max(0, Math.ceil((expiresAt - now) / 86400));
 }
 
+export function subscriptionInputValue(expiresAt: number | null, now: number): string {
+  const days = remainingSubscriptionDays(expiresAt, now);
+  return days > 0 ? String(days) : '';
+}
+
 export function formatLastLaunch(timestamp: number | null | undefined, now: number): string {
   if (!timestamp || timestamp <= 0) return 'Never';
   const seconds = Math.max(0, now - timestamp);

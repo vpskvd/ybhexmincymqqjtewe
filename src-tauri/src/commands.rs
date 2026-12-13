@@ -48,10 +48,7 @@ pub fn close_main_window(app: AppHandle) -> Result<(), LauncherError> {
 
 #[tauri::command]
 pub async fn load_launcher_settings() -> Result<theme::LauncherSettings, LauncherError> {
-    let sync_error = theme::sync_neverwin_profile_full().await.err().map(|error| error.to_string());
-    let mut settings = theme::read_launcher_settings().await?;
-    settings.profile_sync_error = sync_error;
-    Ok(settings)
+    theme::read_launcher_settings().await
 }
 
 #[tauri::command]
@@ -68,7 +65,7 @@ pub async fn save_subscription_days(days: u32) -> Result<theme::LauncherSettings
 }
 
 #[tauri::command]
-pub async fn save_launcher_preferences(username: String, days: Option<u32>, avatar_bytes: Option<Vec<u8>>) -> Result<theme::LauncherSettings, LauncherError> {
+pub async fn save_launcher_preferences(username: Option<String>, days: Option<u32>, avatar_bytes: Option<Vec<u8>>) -> Result<theme::LauncherSettings, LauncherError> {
     theme::save_launcher_preferences(username, days, avatar_bytes).await
 }
 

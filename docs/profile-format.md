@@ -1,7 +1,14 @@
 # Neverwin profile file protocol
 
-The layouts below were checked against the installed v1.3.9 payload's file
-reader/writer and existing files. They describe local profile preferences,
+The layouts below were checked against the installed payload's file
+reader/writer and existing files. On 2026-12-13 the x64 payload at
+`C:\neverwin\payload.dll` had SHA256
+`868bcd15cd6c61a54e152ea322914c24ae86badf5c845903087ccb5cf1180a2d`.
+Live profile validation is at RVA `0x1336BF8`, subscription validation at
+RVA `0x133630C`; the name/avatar writer at RVA `0x1335588` advances their
+separate revisions at packet offsets 24 and 32. These observations apply to
+this build; different file versions must retain the documented version/layout.
+They describe local profile preferences,
 not account authentication. No remote-thread or process-injection changes are
 needed to publish updates through the existing file watcher.
 
@@ -40,8 +47,8 @@ Used by `%LOCALAPPDATA%\Neverwin\profile-sync-v1.bin`.
 | 8 | 4 | Version 1 |
 | 12 | 4 | Total length: 304 + image byte count |
 | 16 | 8 | Overall revision, nonzero |
-| 24 | 8 | Field revision, nonzero and no greater than overall revision |
-| 32 | 8 | Field revision, nonzero and no greater than overall revision |
+| 24 | 8 | Name revision, nonzero and no greater than overall revision |
+| 32 | 8 | Avatar revision, nonzero and no greater than overall revision |
 | 40 | 4 | Actual image length, 1-32768 |
 | 44 | 4 | CRC32 of the complete file, treating these four bytes as zero |
 | 48 | 256 | NUL-terminated UTF-8 name |
@@ -80,3 +87,35 @@ expired, not lifetime. Profile-only saves do not change this deadline.
 The original files are backed up once before replacement. Unit/integration tests
 exercise the codecs and isolated directory writes. Actual visual acceptance in
 an injected game session is a separate runtime check.
+
+## Bidirectional bridge
+
+Opening or refreshing the launcher imports newer game field revisions before
+reading the UI settings. Reads do not publish an older launcher snapshot. The
+UI refreshes every two seconds while visible, and on focus/visibility changes;
+it preserves active input drafts, in-flight saves and the chosen config.
+
+`launcher-profile-sync.json` stores version 1, the last imported/exported name,
+avatar and subscription revisions, and the canonical username. The canonical
+username repairs stale CS:GO server rewrites of `state.json`. The avatar and
+absolute deadline remain in `avatar.png` and `launcher-subscription.json`.
+Although the avatar filename is historical, its content can be PNG/JPEG and its
+data URL uses the actual image signature.
+
+Every explicit save or CS2 launch holds the same game lock across import,
+field-specific edits and export. A subscription/avatar save sends no username
+override. New game resets are imported like other valid snapshots. Deadlines
+are imported as absolute timestamps, including zero/lifetime and passed/expired
+values; reading does not renew them. Compatible images keep their original bytes
+instead of accumulating JPEG conversion losses. Export advances beyond both
+the previous profile and subscription revisions, then acknowledges the writes.
+
+Readers bound packet sizes and validate magic, version, lengths, CRC, UTF-8,
+image decoding and revision relationships. Invalid inputs block export and
+preserve the original files. Tests use isolated synthetic game packets for
+reopen, reset, interleaved field saves, stale server state and malformed input.
+
+Manual runtime check: edit name/avatar/subscription in the installed CS2 DLL,
+return to the launcher, and verify the values refresh; close/reopen the launcher
+and verify they persist. Then change just one launcher field and check the
+other game fields remain. This game/UI interaction is not automated.

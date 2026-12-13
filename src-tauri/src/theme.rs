@@ -117,8 +117,18 @@ pub struct ConfigEntry {
 }
 
 pub async fn read_launcher_settings() -> Result<LauncherSettings, LauncherError> {
+    let _guard = PREFERENCES_LOCK.lock().await;
     let cloud = nl_cloud_path()?;
-    let state: CloudState = serde_json::from_value(ensure_subscription_state(&cloud).await?)?;
+    let local = neverwin_local_dir()?;
+    let _file_lock = profile::lock_files(&local).await?;
+    let sync_error = reconcile_game_profile(&cloud, &local).await.err().map(|error| error.to_string());
+    let mut settings = read_settings_at(&cloud).await?;
+    settings.profile_sync_error = sync_error;
+    Ok(settings)
+}
+
+async fn read_settings_at(cloud: &Path) -> Result<LauncherSettings, LauncherError> {
+    let state: CloudState = serde_json::from_value(ensure_subscription_state(cloud).await?)?;
 
     let configs = state
         .log
@@ -139,14 +149,14 @@ pub async fn read_launcher_settings() -> Result<LauncherSettings, LauncherError>
         Some(_) => format!("{subscription_days} days"),
     };
 
-    let history = crate::launch_history::load(&cloud,
+    let history = crate::launch_history::load(cloud,
         state.last_launch_cs2.or_else(read_cs2_last_launch_fallback), state.last_launch_csgo).await?;
     let last_launch_cs2 = history.cs2;
     let last_launch_csgo = history.csgo;
 
     Ok(LauncherSettings {
         username: state.username,
-        avatar_data_url: load_avatar_data_url(&cloud).await.ok().flatten(),
+        avatar_data_url: load_avatar_data_url(cloud).await.ok().flatten(),
         subscription_days,
         subscription_expires_at: expiry,
         subscription_lifetime: expiry.is_none(),
@@ -205,7 +215,7 @@ fn image_mime_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 pub async fn save_launcher_profile(username: String, avatar_bytes: Option<Vec<u8>>) -> Result<LauncherSettings, LauncherError> {
-    save_preferences(username, None, avatar_bytes).await
+    save_preferences(Some(username), None, avatar_bytes).await
 }
 
 fn validate_avatar(bytes: &[u8]) -> Result<(), LauncherError> {
@@ -223,24 +233,17 @@ async fn persist_avatar_at(cloud: &Path, bytes: &[u8]) -> Result<(), LauncherErr
 }
 
 pub async fn save_launcher_avatar(avatar_bytes: Vec<u8>) -> Result<LauncherSettings, LauncherError> {
-    let _guard = PREFERENCES_LOCK.lock().await;
-    let cloud = nl_cloud_path()?;
-    ensure_subscription_state(&cloud).await?;
-    persist_avatar_at(&cloud, &avatar_bytes).await?;
-    let sync_error = sync_profile_unlocked().await.err().map(|error| error.to_string());
-    let mut settings = read_launcher_settings().await?;
-    settings.profile_sync_error = sync_error;
-    Ok(settings)
+    save_preferences(None, None, Some(avatar_bytes)).await
 }
 
-pub async fn save_launcher_preferences(username: String, days: Option<u32>, avatar_bytes: Option<Vec<u8>>) -> Result<LauncherSettings, LauncherError> {
+pub async fn save_launcher_preferences(username: Option<String>, days: Option<u32>, avatar_bytes: Option<Vec<u8>>) -> Result<LauncherSettings, LauncherError> {
     save_preferences(username, days, avatar_bytes).await
 }
 
-async fn save_preferences(username: String, days: Option<u32>, avatar_bytes: Option<Vec<u8>>) -> Result<LauncherSettings, LauncherError> {
+async fn save_preferences(username: Option<String>, days: Option<u32>, avatar_bytes: Option<Vec<u8>>) -> Result<LauncherSettings, LauncherError> {
     let _guard = PREFERENCES_LOCK.lock().await;
-    let username = username.trim();
-    if username.is_empty() || username.chars().count() > 32 || username.chars().any(char::is_control) {
+    let username = username.as_deref().map(str::trim);
+    if username.is_some_and(|name| name.is_empty() || name.chars().count() > 32 || name.chars().any(char::is_control)) {
         return Err(LauncherError::Validation("profile name must contain 1–32 characters".into()));
     }
     if days.is_some_and(|days| days > 36500) {
@@ -250,41 +253,41 @@ async fn save_preferences(username: String, days: Option<u32>, avatar_bytes: Opt
         validate_avatar(bytes)?;
     }
     let cloud = nl_cloud_path()?;
+    let local = neverwin_local_dir()?;
+    let _file_lock = profile::lock_files(&local).await?;
+    save_preferences_at(&cloud, Path::new("C:\\neverwin"), &local, username, days, avatar_bytes).await
+}
+
+async fn save_preferences_at(cloud: &Path, root: &Path, local: &Path, username: Option<&str>, days: Option<u32>, avatar_bytes: Option<Vec<u8>>) -> Result<LauncherSettings, LauncherError> {
+    reconcile_game_profile(cloud, local).await?;
     let now = subscription::now()?;
-    ensure_subscription_state(&cloud).await?;
     let subscription_guard = SUBSCRIPTION_LOCK.lock().await;
-    state::update(&cloud, |value| {
-        value["username"] = serde_json::json!(username);
+    state::update(cloud, |value| {
+        if let Some(username) = username { value["username"] = serde_json::json!(username); }
         if let Some(days) = days { subscription::set_days(value, days, now); }
     }).await?;
-    if days.is_some() { write_subscription_metadata(&cloud, days.filter(|days| *days > 0).map(|days| now + u64::from(days) * subscription::DAY)).await?; }
+    if let Some(username) = username {
+        let mut revisions = read_profile_revisions(cloud).await?;
+        revisions.username = Some(username.into());
+        write_profile_revisions(cloud, &revisions).await?;
+    }
+    if days.is_some() { write_subscription_metadata(cloud, days.filter(|days| *days > 0).map(|days| now + u64::from(days) * subscription::DAY)).await?; }
     drop(subscription_guard);
     if let Some(bytes) = avatar_bytes {
-        state::atomic_write(&cloud.join("avatar.png"), &bytes).await?;
+        persist_avatar_at(cloud, &bytes).await?;
     }
-    settings_after_sync().await
+    settings_after_sync(cloud, root, local).await
 }
 
 pub async fn save_subscription_days(days: u32) -> Result<LauncherSettings, LauncherError> {
-    let _guard = PREFERENCES_LOCK.lock().await;
-    if days > 36500 {
-        return Err(LauncherError::Validation("Subscription days must be 0–36500".into()));
-    }
-    let cloud = nl_cloud_path()?;
-    let now = subscription::now()?;
-    ensure_subscription_state(&cloud).await?;
-    let subscription_guard = SUBSCRIPTION_LOCK.lock().await;
-    state::update(&cloud, |value| subscription::set_days(value, days, now)).await?;
-    write_subscription_metadata(&cloud, (days > 0).then_some(now + u64::from(days) * subscription::DAY)).await?;
-    drop(subscription_guard);
-    settings_after_sync().await
+    save_preferences(None, Some(days), None).await
 }
 
-async fn settings_after_sync() -> Result<LauncherSettings, LauncherError> {
+async fn settings_after_sync(cloud: &Path, root: &Path, local: &Path) -> Result<LauncherSettings, LauncherError> {
     // Local persistence has already succeeded. Report a projection failure separately
     // so the UI cannot retry an already committed subscription and extend its deadline.
-    let sync_error = sync_profile_unlocked().await.err().map(|error| error.to_string());
-    let mut settings = read_launcher_settings().await?;
+    let sync_error = publish_profile_at(cloud, root, local).await.err().map(|error| error.to_string());
+    let mut settings = read_settings_at(cloud).await?;
     settings.profile_sync_error = sync_error;
     Ok(settings)
 }
@@ -341,26 +344,237 @@ async fn ensure_subscription_state(cloud: &Path) -> Result<serde_json::Value, La
     state::read(cloud).await
 }
 
-async fn sync_profile_unlocked() -> Result<(), LauncherError> {
-    let cloud = nl_cloud_path()?;
-    let value = ensure_subscription_state(&cloud).await?;
+fn neverwin_local_dir() -> Result<PathBuf, LauncherError> {
+    Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA")
+        .ok_or_else(|| LauncherError::System("LOCALAPPDATA is not available".into()))?).join("Neverwin"))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ProfileRevisions {
+    version: u32,
+    name: u64,
+    avatar: u64,
+    subscription: u64,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+impl Default for ProfileRevisions {
+    fn default() -> Self { Self { version: 1, name: 0, avatar: 0, subscription: 0, username: None } }
+}
+
+async fn write_profile_revisions(cloud: &Path, revisions: &ProfileRevisions) -> Result<(), LauncherError> {
+    state::atomic_write(&cloud.join("launcher-profile-sync.json"), &serde_json::to_vec_pretty(revisions)?).await
+}
+
+async fn read_profile_revisions(cloud: &Path) -> Result<ProfileRevisions, LauncherError> {
+    let path = cloud.join("launcher-profile-sync.json");
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(ProfileRevisions::default()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes).await?;
+    if bytes.len() > 4096 { return Err(LauncherError::Validation("oversized launcher-profile-sync.json; original file preserved".into())); }
+    let value: ProfileRevisions = serde_json::from_slice(&bytes)?;
+    if value.version != 1 || value.username.as_ref().is_some_and(|name| name.trim().is_empty() || name.len() > 255 || name.chars().any(char::is_control)) {
+        return Err(LauncherError::Validation("invalid launcher-profile-sync.json; original file preserved".into()));
+    }
+    Ok(value)
+}
+
+// Caller holds both PREFERENCES_LOCK and the game's profile-sync-v1.lock.
+// Read the game before editing/exporting; acknowledge only committed imports.
+async fn reconcile_game_profile(cloud: &Path, local: &Path) -> Result<(), LauncherError> {
+    let (live, subscription) = profile::read_live_files(local).await?;
+    let mut applied = read_profile_revisions(cloud).await?;
+    let value = ensure_subscription_state(cloud).await?;
+    let mut changed = false;
+    if applied.username.is_none() {
+        applied.username = Some(value.get("username").and_then(serde_json::Value::as_str).unwrap_or("Player").into());
+        changed = true;
+    }
+    if let Some(live) = live {
+        if live.name_revision > applied.name {
+            applied.username = Some(live.name);
+            applied.name = live.name_revision;
+            changed = true;
+        }
+        if live.avatar_revision > applied.avatar {
+            state::atomic_write(&cloud.join("avatar.png"), &live.avatar).await?;
+            applied.avatar = live.avatar_revision;
+            changed = true;
+        }
+    }
+    // The CS:GO server can rewrite state.json from its in-memory copy. The
+    // bridge's canonical name survives that rewrite, like the deadline file.
+    if value.get("username").and_then(serde_json::Value::as_str) != applied.username.as_deref() {
+        state::update(cloud, |value| value["username"] = serde_json::json!(applied.username)).await?;
+    }
+    if let Some(subscription) = subscription {
+        if subscription.revision > applied.subscription {
+            let _guard = SUBSCRIPTION_LOCK.lock().await;
+            write_subscription_metadata(cloud, subscription.expiry).await?;
+            let now = subscription::now()?;
+            state::update(cloud, |value| {
+                value["subscription_expires_at"] = serde_json::json!(subscription.expiry);
+                value["subscription_days"] = serde_json::json!(subscription::remaining(subscription.expiry, now));
+            }).await?;
+            applied.subscription = subscription.revision;
+            changed = true;
+        }
+    }
+    if changed { write_profile_revisions(cloud, &applied).await?; }
+    Ok(())
+}
+
+async fn publish_profile_locked(cloud: &Path, local: &Path) -> Result<(), LauncherError> {
+    publish_profile_at(cloud, Path::new("C:\\neverwin"), local).await
+}
+
+async fn publish_profile_at(cloud: &Path, root: &Path, local: &Path) -> Result<(), LauncherError> {
+    let value = ensure_subscription_state(cloud).await?;
     let name = value.get("username").and_then(serde_json::Value::as_str).unwrap_or("Player").to_string();
-    let raw_avatar = read_avatar(&cloud).await?;
+    let raw_avatar = read_avatar(cloud).await?;
     let avatar = tokio::task::spawn_blocking(move || profile::prepare_avatar(raw_avatar.as_deref()))
         .await.map_err(|e| LauncherError::System(e.to_string()))??;
-    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| LauncherError::System("LOCALAPPDATA is not available".into()))?).join("Neverwin");
-    profile::write_files(Path::new("C:\\neverwin"), &local, &name, &avatar, subscription::expiry(&value)).await
+    let revision = profile::write_files_locked(root, local, &name, &avatar, subscription::expiry(&value)).await?;
+    write_profile_revisions(cloud, &ProfileRevisions { version: 1, name: revision, avatar: revision, subscription: revision, username: Some(name) }).await
 }
 
 pub async fn sync_neverwin_profile_full() -> Result<(), LauncherError> {
     let _guard = PREFERENCES_LOCK.lock().await;
-    sync_profile_unlocked().await
+    let cloud = nl_cloud_path()?;
+    let local = neverwin_local_dir()?;
+    let _file_lock = profile::lock_files(&local).await?;
+    reconcile_game_profile(&cloud, &local).await?;
+    publish_profile_locked(&cloud, &local).await
 }
 
 #[cfg(test)]
 mod subscription_tests {
     use super::*;
+
+    struct SyncFixture { directory: PathBuf, cloud: PathBuf, root: PathBuf, local: PathBuf }
+
+    impl SyncFixture {
+        async fn new() -> Self {
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let directory = std::env::temp_dir().join(format!("nl-profile-bridge-{}-{nonce}", std::process::id()));
+            let fixture = Self { cloud: directory.join("cloud"), root: directory.join("root"), local: directory.join("local"), directory };
+            state::update(&fixture.cloud, |value| value["username"] = serde_json::json!("Launcher name")).await.unwrap();
+            tokio::fs::create_dir_all(&fixture.local).await.unwrap();
+            fixture
+        }
+    }
+
+    impl Drop for SyncFixture {
+        fn drop(&mut self) {
+            let resolved = self.directory.canonicalize().unwrap();
+            assert_eq!(resolved.parent(), Some(std::env::temp_dir().canonicalize().unwrap().as_path()));
+            assert!(resolved.file_name().unwrap().to_string_lossy().starts_with(&format!("nl-profile-bridge-{}-", std::process::id())));
+            std::fs::remove_dir_all(resolved).unwrap();
+        }
+    }
+
+    fn test_avatar(color: [u8; 3]) -> Vec<u8> {
+        let image = image::RgbImage::from_pixel(16, 16, image::Rgb(color));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn game_edits_and_resets_survive_reopen_and_independent_launcher_saves() {
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+            let _guard = PREFERENCES_LOCK.lock().await;
+            let f = SyncFixture::new().await;
+            let _file_lock = profile::lock_files(&f.local).await.unwrap();
+            publish_profile_at(&f.cloud, &f.root, &f.local).await.unwrap();
+            let revision = profile::read_live_files(&f.local).await.unwrap().0.unwrap().revision + 1;
+            let game_avatar = test_avatar([200, 30, 80]);
+            let game_expiry = subscription::now().unwrap() + 3 * subscription::DAY + 123;
+            let game_packet = profile::encode_live_profile("Game name", &game_avatar, revision).unwrap();
+            state::atomic_write(&f.local.join("profile-sync-v1.bin"), &game_packet).await.unwrap();
+            state::atomic_write(&f.local.join("subscription-sync-v1.bin"), &profile::encode_subscription(Some(game_expiry), revision)).await.unwrap();
+            for _ in 0..2 {
+                reconcile_game_profile(&f.cloud, &f.local).await.unwrap();
+                let settings = read_settings_at(&f.cloud).await.unwrap();
+                assert_eq!(settings.username, "Game name");
+                assert_eq!(settings.subscription_expires_at, Some(game_expiry));
+                assert_eq!(read_avatar(&f.cloud).await.unwrap().unwrap(), game_avatar);
+                assert_eq!(tokio::fs::read(f.local.join("profile-sync-v1.bin")).await.unwrap(), game_packet);
+            }
+            state::update(&f.cloud, |value| value["username"] = serde_json::json!("Stale server name")).await.unwrap();
+            reconcile_game_profile(&f.cloud, &f.local).await.unwrap();
+            assert_eq!(read_settings_at(&f.cloud).await.unwrap().username, "Game name");
+            // A subscription-only save must not restore the launcher's old name/image.
+            let settings = save_preferences_at(&f.cloud, &f.root, &f.local, None, Some(12), None).await.unwrap();
+            assert_eq!(settings.username, "Game name");
+            assert_eq!(settings.subscription_days, 12);
+            let live = profile::read_live_files(&f.local).await.unwrap().0.unwrap();
+            assert_eq!(live.name, "Game name");
+            assert_eq!(live.avatar, game_avatar);
+            // A game edit arrives before a launcher avatar upload.
+            let revision = live.revision + 1;
+            let next_expiry = subscription::now().unwrap() + 5 * subscription::DAY;
+            state::atomic_write(&f.local.join("profile-sync-v1.bin"), &profile::encode_live_profile("New game name", &game_avatar, revision).unwrap()).await.unwrap();
+            state::atomic_write(&f.local.join("subscription-sync-v1.bin"), &profile::encode_subscription(Some(next_expiry), revision)).await.unwrap();
+            let launcher_avatar = test_avatar([30, 100, 220]);
+            let settings = save_preferences_at(&f.cloud, &f.root, &f.local, None, None, Some(launcher_avatar.clone())).await.unwrap();
+            assert_eq!(settings.username, "New game name");
+            assert_eq!(settings.subscription_expires_at, Some(next_expiry));
+            assert_eq!(read_avatar(&f.cloud).await.unwrap().unwrap(), launcher_avatar);
+            let settings = save_preferences_at(&f.cloud, &f.root, &f.local, Some("Launcher edited name"), None, None).await.unwrap();
+            assert_eq!(settings.subscription_expires_at, Some(next_expiry));
+            assert_eq!(profile::read_live_files(&f.local).await.unwrap().0.unwrap().avatar, launcher_avatar);
+            // Reset is an ordinary newer game snapshot, including lifetime.
+            let revision = profile::read_live_files(&f.local).await.unwrap().0.unwrap().revision + 1;
+            let reset_avatar = profile::prepare_avatar(None).unwrap();
+            state::atomic_write(&f.local.join("profile-sync-v1.bin"), &profile::encode_live_profile("Player", &reset_avatar, revision).unwrap()).await.unwrap();
+            state::atomic_write(&f.local.join("subscription-sync-v1.bin"), &profile::encode_subscription(None, revision)).await.unwrap();
+            reconcile_game_profile(&f.cloud, &f.local).await.unwrap();
+            let settings = read_settings_at(&f.cloud).await.unwrap();
+            assert_eq!(settings.username, "Player");
+            assert!(settings.subscription_lifetime);
+            assert_eq!(read_avatar(&f.cloud).await.unwrap().unwrap(), reset_avatar);
+        });
+    }
+
+    #[test]
+    fn unchanged_game_fields_and_corrupt_packets_cannot_rollback_local_edits() {
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+            let _guard = PREFERENCES_LOCK.lock().await;
+            let f = SyncFixture::new().await;
+            let _file_lock = profile::lock_files(&f.local).await.unwrap();
+            publish_profile_at(&f.cloud, &f.root, &f.local).await.unwrap();
+            save_preferences_at(&f.cloud, &f.root, &f.local, Some("New local name"), None, None).await.unwrap();
+            let revision = profile::read_live_files(&f.local).await.unwrap().0.unwrap().revision;
+            let avatar = test_avatar([10, 200, 120]);
+            let mut packet = profile::encode_live_profile("Old name", &avatar, revision + 1).unwrap();
+            packet[24..32].copy_from_slice(&revision.to_le_bytes()); // Only the avatar changed in the game.
+            packet[44..48].fill(0);
+            let mut crc = !0u32;
+            for &byte in &packet {
+                crc ^= u32::from(byte);
+                for _ in 0..8 { crc = (crc >> 1) ^ (0xedb88320u32.wrapping_mul(crc & 1)); }
+            }
+            packet[44..48].copy_from_slice(&(!crc).to_le_bytes());
+            state::atomic_write(&f.local.join("profile-sync-v1.bin"), &packet).await.unwrap();
+            reconcile_game_profile(&f.cloud, &f.local).await.unwrap();
+            assert_eq!(read_settings_at(&f.cloud).await.unwrap().username, "New local name");
+            assert_eq!(read_avatar(&f.cloud).await.unwrap().unwrap(), avatar);
+            let state_before = tokio::fs::read(f.cloud.join("state.json")).await.unwrap();
+            let deadline_before = tokio::fs::read(f.cloud.join("launcher-subscription.json")).await.unwrap();
+            packet[48] ^= 1; // CRC no longer matches.
+            state::atomic_write(&f.local.join("profile-sync-v1.bin"), &packet).await.unwrap();
+            assert!(save_preferences_at(&f.cloud, &f.root, &f.local, Some("Must not apply"), Some(99), None).await.is_err());
+            assert_eq!(tokio::fs::read(f.cloud.join("state.json")).await.unwrap(), state_before);
+            assert_eq!(tokio::fs::read(f.cloud.join("launcher-subscription.json")).await.unwrap(), deadline_before);
+            assert_eq!(tokio::fs::read(f.local.join("profile-sync-v1.bin")).await.unwrap(), packet);
+        });
+    }
 
     #[test]
     fn avatar_autosave_preserves_name_and_deadline_and_rejects_invalid_images() {

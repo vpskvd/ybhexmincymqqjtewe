@@ -18,6 +18,14 @@ pub fn prepare_avatar(bytes: Option<&[u8]>) -> Result<Vec<u8>, LauncherError> {
     } else {
         image::DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 64, Rgb([3, 13, 25])))
     };
+    // Keep an already compatible game image byte-for-byte. Re-encoding on every
+    // name/subscription save would degrade JPEGs and change their cache ID.
+    if let Some(bytes) = bytes {
+        if bytes.len() <= MAX_AVATAR && source.width() <= 256 && source.height() <= 256
+            && (bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff")) {
+            return Ok(bytes.to_vec());
+        }
+    }
     for edge in [256, 192, 128, 96] {
         let rgba = source.resize(edge, edge, FilterType::Lanczos3).to_rgba8();
         let mut rgb = RgbImage::new(rgba.width(), rgba.height());
@@ -117,18 +125,112 @@ pub fn read_subscription(bytes: &[u8], now: u64) -> Option<Option<u64>> {
     None
 }
 
-pub async fn write_files(root: &Path, local: &Path, name: &str, avatar: &[u8], expiry: Option<u64>) -> Result<(), LauncherError> {
+#[derive(Debug)]
+pub struct LiveProfile {
+    pub revision: u64,
+    pub name_revision: u64,
+    pub avatar_revision: u64,
+    pub name: String,
+    pub avatar: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct LiveSubscription {
+    pub revision: u64,
+    pub expiry: Option<u64>,
+}
+
+fn invalid_packet(kind: &str) -> LauncherError {
+    LauncherError::Validation(format!("invalid CS2 {kind} sync file; original file preserved"))
+}
+
+pub fn decode_live_profile(bytes: &[u8]) -> Result<LiveProfile, LauncherError> {
+    if bytes.len() <= 304 || bytes.len() > 304 + MAX_AVATAR || &bytes[..8] != b"NWPSYNC1"
+        || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != 1
+        || u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize != bytes.len()
+        || u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize != bytes.len() - 304
+        || u32::from_le_bytes(bytes[44..48].try_into().unwrap()) != crc32_zeroed(bytes, 44..48) {
+        return Err(invalid_packet("profile"));
+    }
+    let revision = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    let name_revision = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    let avatar_revision = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+    if revision == 0 || name_revision == 0 || avatar_revision == 0
+        || name_revision > revision || avatar_revision > revision {
+        return Err(invalid_packet("profile revision"));
+    }
+    let field = &bytes[48..304];
+    let end = field.iter().position(|byte| *byte == 0).ok_or_else(|| invalid_packet("name"))?;
+    let name = std::str::from_utf8(&field[..end]).map_err(|_| invalid_packet("UTF-8 name"))?;
+    name_bytes(name)?;
+    let avatar = bytes[304..].to_vec();
+    // Validate with the same bounded decoder used for local avatar uploads.
+    prepare_avatar(Some(&avatar))?;
+    Ok(LiveProfile { revision, name_revision, avatar_revision, name: name.into(), avatar })
+}
+
+pub fn decode_subscription(bytes: &[u8]) -> Result<LiveSubscription, LauncherError> {
+    if bytes.len() != 32 || &bytes[..8] != b"NWSUBSY1"
+        || u32::from_le_bytes(bytes[8..12].try_into().unwrap()) != 1
+        || u32::from_le_bytes(bytes[12..16].try_into().unwrap()) != crc32_zeroed(bytes, 12..16) {
+        return Err(invalid_packet("subscription"));
+    }
+    let revision = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    let expiry = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+    if revision == 0 || expiry > i64::MAX as u64 { return Err(invalid_packet("subscription revision")); }
+    Ok(LiveSubscription { revision, expiry: (expiry != 0).then_some(expiry) })
+}
+
+pub async fn lock_files(local: &Path) -> Result<std::fs::File, LauncherError> {
+    tokio::fs::create_dir_all(local).await?;
+    state::acquire_file_lock(&local.join("profile-sync-v1.lock")).await
+}
+
+pub async fn read_live_files(local: &Path) -> Result<(Option<LiveProfile>, Option<LiveSubscription>), LauncherError> {
+    let live = read_bounded(&local.join("profile-sync-v1.bin"), 304 + MAX_AVATAR).await?
+        .map(|bytes| decode_live_profile(&bytes)).transpose()?;
+    let subscription = read_bounded(&local.join("subscription-sync-v1.bin"), 32).await?
+        .map(|bytes| {
+            // A legacy subscription is migrated by ensure_subscription_state,
+            // then replaced on the next explicit launcher profile save.
+            if decode_subscription(&bytes).is_err()
+                && read_subscription(&bytes, crate::subscription::now()?).is_some() {
+                return Ok(None);
+            }
+            decode_subscription(&bytes).map(Some)
+        }).transpose()?.flatten();
+    Ok((live, subscription))
+}
+
+async fn read_bounded(path: &Path, max: usize) -> Result<Option<Vec<u8>>, LauncherError> {
+    use tokio::io::AsyncReadExt;
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes).await?;
+    if bytes.len() > max { return Err(invalid_packet("oversized")); }
+    Ok(Some(bytes))
+}
+
+#[cfg(test)]
+pub async fn write_files(root: &Path, local: &Path, name: &str, avatar: &[u8], expiry: Option<u64>) -> Result<u64, LauncherError> {
+    let _lock = lock_files(local).await?;
+    write_files_locked(root, local, name, avatar, expiry).await
+}
+
+// Caller holds profile-sync-v1.lock across import, canonical edits and export.
+pub async fn write_files_locked(root: &Path, local: &Path, name: &str, avatar: &[u8], expiry: Option<u64>) -> Result<u64, LauncherError> {
     tokio::fs::create_dir_all(root).await?;
     tokio::fs::create_dir_all(local).await?;
-    // The watcher uses the same share-denied lock file. Keep it until all projections are committed.
-    let _lock = state::acquire_file_lock(&local.join("profile-sync-v1.lock")).await?;
-    let previous = read_optional(&local.join("profile-sync-v1.bin")).await?.unwrap_or_default();
-    let old_revision = if previous.len() >= 24 && previous.starts_with(b"NWPSYNC1") {
-        u64::from_le_bytes(previous[16..24].try_into().unwrap())
-    } else { 0 };
+    let (previous, previous_subscription) = read_live_files(local).await?;
+    let old_revision = previous.map(|value| value.revision).unwrap_or(0)
+        .max(previous_subscription.map(|value| value.revision).unwrap_or(0));
     let milliseconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| LauncherError::System(e.to_string()))?.as_millis() as u64;
-    let revision = milliseconds.max(old_revision.saturating_add(1));
+    let revision = milliseconds.max(old_revision.checked_add(1).ok_or_else(|| invalid_packet("exhausted revision"))?);
     let persistent = encode_profile(name, avatar, expiry)?;
     let live = encode_live_profile(name, avatar, revision)?;
     for path in [root.join("profile.bin"), local.join("profile-settings-v1.bin"), local.join("profile-sync-v1.bin"), local.join("subscription-sync-v1.bin")] {
@@ -143,7 +245,7 @@ pub async fn write_files(root: &Path, local: &Path, name: &str, avatar: &[u8], e
     state::atomic_write(&local.join("profile-settings-v1.bin"), &persistent).await?;
     state::atomic_write(&local.join("subscription-sync-v1.bin"), &encode_subscription(expiry, revision)).await?;
     state::atomic_write(&local.join("profile-sync-v1.bin"), &live).await?;
-    Ok(())
+    Ok(revision)
 }
 
 async fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, LauncherError> {
@@ -157,6 +259,52 @@ async fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, LauncherError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn game_packets_validate_lengths_revisions_names_images_and_checksums() {
+        let avatar = prepare_avatar(None).unwrap();
+        assert_eq!(prepare_avatar(Some(&avatar)).unwrap(), avatar);
+        let bytes = encode_live_profile("Игрок", &avatar, 17).unwrap();
+        let decoded = decode_live_profile(&bytes).unwrap();
+        assert_eq!(decoded.name, "Игрок");
+        assert_eq!((decoded.revision, decoded.name_revision, decoded.avatar_revision), (17, 17, 17));
+        assert_eq!(decoded.avatar, avatar);
+        for size in [0, 7, 48, 304, bytes.len() - 1] {
+            assert!(decode_live_profile(&bytes[..size]).is_err());
+        }
+        for index in [8, 12, 16, 24, 32, 40, 44, 48, 304] {
+            let mut damaged = bytes.clone();
+            damaged[index] ^= 0x80;
+            assert!(decode_live_profile(&damaged).is_err());
+        }
+        for index in [24, 32] {
+            let mut invalid_revision = bytes.clone();
+            invalid_revision[index..index+8].copy_from_slice(&18u64.to_le_bytes());
+            let crc = crc32_zeroed(&invalid_revision, 44..48);
+            invalid_revision[44..48].copy_from_slice(&crc.to_le_bytes());
+            assert!(decode_live_profile(&invalid_revision).is_err());
+        }
+        let mut invalid_name = bytes.clone();
+        invalid_name[48..304].fill(b'x');
+        let crc = crc32_zeroed(&invalid_name, 44..48);
+        invalid_name[44..48].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode_live_profile(&invalid_name).is_err());
+        let mut invalid_image = bytes.clone();
+        invalid_image[304..].fill(0);
+        let crc = crc32_zeroed(&invalid_image, 44..48);
+        invalid_image[44..48].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode_live_profile(&invalid_image).is_err());
+        for expiry in [None, Some(999), Some(1_900_000_000)] {
+            let bytes = encode_subscription(expiry, 18);
+            let decoded = decode_subscription(&bytes).unwrap();
+            assert_eq!(decoded.revision, 18);
+            assert_eq!(decoded.expiry, expiry);
+        }
+        let mut zero_revision = encode_subscription(None, 1);
+        zero_revision[16..24].fill(0);
+        let crc = crc32_zeroed(&zero_revision, 12..16);
+        zero_revision[12..16].copy_from_slice(&crc.to_le_bytes());
+        assert!(decode_subscription(&zero_revision).is_err());
+    }
     #[test]
     fn profile_updates_avatar_for_finite_and_lifetime_subscriptions() {
         let avatar = prepare_avatar(None).unwrap();
