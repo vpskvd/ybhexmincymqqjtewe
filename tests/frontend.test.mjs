@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { errorMessage, parseSubscriptionDays, remainingSubscriptionDays } from '../src/lib/preferences.ts';
+import { errorMessage, parseSubscriptionDays, remainingSubscriptionDays, formatLastLaunch } from '../src/lib/preferences.ts';
 import { withProgress } from '../src/lib/progress.ts';
 import { canOpenGame, emptyChannel, friendlyFailure, usesChannelRelease } from '../src/lib/channel.ts';
 
@@ -12,17 +12,13 @@ test('outdated status disables installed games independently of subscription', (
   expect(canOpenGame(false, channel.games.csgo)).toBe(false);
 });
 
-test('the CS:GO update channel only overrides Gamesense', () => {
-  const release = emptyChannel().games.csgo;
-  expect(usesChannelRelease('csgo', release, 'v1')).toBe(false);
-  release.download_url = 'https://example.invalid/payload.dll';
-  expect(usesChannelRelease('csgo', release, 'v1')).toBe(false);
-  expect(usesChannelRelease('csgo', release, 'v2')).toBe(false);
-  release.software = '';
-  expect(usesChannelRelease('csgo', release, 'v1')).toBe(false);
-  release.software = 'v2';
-  expect(usesChannelRelease('csgo', release, 'v1')).toBe(false);
-  expect(usesChannelRelease('csgo', release, 'v2')).toBe(true);
+test('CS:GO uses its pinned Neverlose release while CS2 accepts the channel DLL', () => {
+  for (const game of ['csgo', 'cs2']) {
+    const release = emptyChannel().games[game];
+    expect(usesChannelRelease(game, release, 'v1')).toBe(false);
+    release.download_url = 'https://github.com/example/releases/releases/download/v1/payload.dll';
+    expect(usesChannelRelease(game, release, 'v1')).toBe(game === 'cs2');
+  }
 });
 
 test('launch errors have short readable messages without exposing service URLs', () => {
@@ -47,6 +43,18 @@ test('DLL replacement and native errors remain actionable', () => {
   expect(friendlyFailure('bad payload from https://example.com/binary')).not.toContain('https://');
 });
 
+test('native addresses containing 403 or 429 are not HTTP rate limits', () => {
+  for (const address of ['0x403A0000', '0x42980000']) {
+    const error = `The fixed Neverlose range is occupied (allocation ${address}). Close CS:GO completely.`;
+    expect(friendlyFailure(error)).toContain(address);
+    expect(friendlyFailure(error)).not.toContain('update service is busy');
+  }
+  expect(friendlyFailure('HTTP status client error (403 Forbidden) for url')).toContain('denied access');
+  expect(friendlyFailure('HTTP 429')).toContain('service is busy');
+  expect(friendlyFailure('GitHub is temporarily rate limited')).toContain('service is busy');
+  expect(friendlyFailure('Neverlose is already loaded; close CS:GO')).toContain('Close CS:GO');
+});
+
 test('subscription input rejects negative, decimal and mixed values', () => {
   for (const value of ['-1', '1.5', '10abc', '36501', '1e2', 'Infinity']) {
     expect(() => parseSubscriptionDays(value)).toThrow();
@@ -64,6 +72,16 @@ test('subscription countdown survives closed launcher and preserves expired stat
   expect(remainingSubscriptionDays(end, end)).toBe(0);
   expect(remainingSubscriptionDays(end, end + 86400)).toBe(0);
   expect(remainingSubscriptionDays(null, end)).toBe(0);
+});
+
+test('Last launch advances with the clock and handles missing or future values', () => {
+  expect(formatLastLaunch(null, 1000)).toBe('Never');
+  expect(formatLastLaunch(1000, 1000)).toBe('Just now');
+  expect(formatLastLaunch(1000, 1060)).toBe('1 m ago');
+  expect(formatLastLaunch(1000, 1120)).toBe('2 m ago');
+  expect(formatLastLaunch(1000, 4600)).toBe('1 h ago');
+  expect(formatLastLaunch(1000, 87400)).toBe('1 d ago');
+  expect(formatLastLaunch(1100, 1000)).toBe('Just now');
 });
 
 test('failed operation cancels progress without scheduling more frames', async () => {

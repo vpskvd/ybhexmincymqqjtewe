@@ -1,0 +1,3 @@
+[build]
+# Keep local builds responsive while a game or other apps are running.
+jobs = 1

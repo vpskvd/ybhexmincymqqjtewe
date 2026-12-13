@@ -1,12 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { errorMessage, parseSubscriptionDays, remainingSubscriptionDays } from '$lib/preferences';
+  import { errorMessage, parseSubscriptionDays, remainingSubscriptionDays, formatLastLaunch } from '$lib/preferences';
   import { withProgress } from '$lib/progress';
   import { isLauncherTheme, launcherThemes, themeStyle, type LauncherThemeName } from '$lib/themes';
   import { emptyChannel, canOpenGame, friendlyFailure, usesChannelRelease, type ChannelDocument } from '$lib/channel';
   import { scale } from 'svelte/transition';
   import { cubicOut } from 'svelte/easing';
   import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { getCurrentWindow } from '@tauri-apps/api/window';
 
@@ -64,7 +65,6 @@
   );
   let branch = $state<Branch>('Release');
   let branchOpen = $state(false);
-  let versionOpen = $state(false);
   let configOpen = $state(false);
   let profileOpen = $state(false);
   let channel = $state<ChannelDocument>(emptyChannel());
@@ -103,18 +103,10 @@
       updated_at: '',
       url: '',
       assets: []
-    },
-    {
-      tag: 'v2',
-      name: 'Gamesense',
-      changelog: 'Gamesense for Counter-Strike: Global Offensive Legacy.',
-      updated_at: '',
-      url: 'https://github.com/vpskvd/potehwjbn/releases/tag/v2',
-      assets: []
     }
   ];
 
-  let csgoSelectedVersion = $state<string>('v1');
+  const csgoSelectedVersion = 'v1';
   let cs2SelectedVersion = $state<string>('');
   let cs2GitMetadata = $state<LauncherGitMetadata>({ releases: [], nightlies: [] });
   let csgoGitMetadata = $state<LauncherGitMetadata>({ releases: CSGO_RELEASES, nightlies: [] });
@@ -152,7 +144,7 @@
   const customRelease = $derived(usesChannelRelease(game, remoteRelease, selectedVersion));
   const selectedVersionLabel = $derived(customRelease ? remoteRelease.version :
     game === 'csgo'
-      ? (selectedVersionData?.name ?? (selectedVersion === 'v2' ? 'Gamesense' : 'Neverlose'))
+      ? (selectedVersionData?.name ?? 'Neverlose')
       : (selectedVersion || 'No builds')
   );
   const selectedBranchLabel = $derived(`${branch} ${selectedVersionLabel}`);
@@ -262,6 +254,13 @@
     };
 
     const blockDevtoolsShortcuts = (event: KeyboardEvent) => {
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const focused = document.activeElement;
+        if (focused instanceof HTMLElement && focused.matches('button, a')) focused.blur();
+        return;
+      }
       const key = event.key.toLowerCase();
       const opensDevtools =
         event.key === 'F12' ||
@@ -278,7 +277,7 @@
         // Input Escape handlers cancel just the field being edited.
         if (profileOpen && event.target instanceof HTMLInputElement && event.target.closest('.profile-popout')) return;
         if (profileOpen) { cancelProfileEdit(); profileOpen = false; }
-        else if (!branchOpen && !versionOpen && !clientMenuOpen && !configOpen && view === 'details') closeDetails();
+        else if (!branchOpen && !clientMenuOpen && !configOpen && view === 'details') closeDetails();
         closeMenus();
         event.preventDefault();
         event.stopPropagation();
@@ -305,15 +304,25 @@
     window.addEventListener('mousedown', dragWindow, true);
 
     try {
-      const savedCsgo = localStorage.getItem('nl_csgo_version');
-      if (savedCsgo && (savedCsgo === 'v1' || savedCsgo === 'v2')) {
-        csgoSelectedVersion = savedCsgo;
-      }
+      localStorage.removeItem('nl_csgo_version');
+      localStorage.removeItem('nl_csgo_software');
       const savedClient = localStorage.getItem('nl_csgo_client_type');
       if (savedClient && (savedClient === 'standalone' || savedClient === 'steam')) {
         csgoClientType = savedClient;
       }
     } catch {}
+
+    let disposed = false;
+    let unlistenSession: (() => void) | undefined;
+    if (usesLauncherBackend()) {
+      void listen<string>('csgo-session-error', (event) => {
+        window.clearTimeout(closeTimer);
+        notice = { title: 'CS:GO session stopped', message: friendlyFailure(event.payload) };
+        view = 'details';
+        progress = 0;
+        launchPending = false;
+      }).then((unlisten) => { if (disposed) unlisten(); else unlistenSession = unlisten; });
+    }
 
     void loadTheme();
     void loadSettings();
@@ -326,6 +335,8 @@
     }, 15000);
 
     return () => {
+      disposed = true;
+      unlistenSession?.();
       motionPreference.removeEventListener('change', updateMotionPreference);
       window.clearInterval(timeTicker);
       window.clearTimeout(bootTimer);
@@ -509,7 +520,6 @@
     closeTimer = undefined;
     view = 'details';
     branchOpen = false;
-    versionOpen = false;
     clientMenuOpen = false;
     configOpen = false;
     launchPending = false;
@@ -520,7 +530,6 @@
     if (view !== 'details') return;
     launchRevision++;
     branchOpen = false;
-    versionOpen = false;
     clientMenuOpen = false;
     configOpen = false;
     launchPending = false;
@@ -538,7 +547,6 @@
 
   function toggleBranch(event: MouseEvent) {
     event.stopPropagation();
-    versionOpen = false;
     configOpen = false;
     branchOpen = !branchOpen;
   }
@@ -549,29 +557,8 @@
     branchOpen = false;
   }
 
-  function toggleVersion(event: MouseEvent) {
-    event.stopPropagation();
-    configOpen = false;
-    branchOpen = false;
-    clientMenuOpen = false;
-    versionOpen = !versionOpen;
-  }
-
-  function selectVersion(version: string) {
-    if (game === 'csgo') {
-      csgoSelectedVersion = version;
-      try {
-        localStorage.setItem('nl_csgo_version', version);
-      } catch {}
-    } else {
-      cs2SelectedVersion = version;
-    }
-    versionOpen = false;
-  }
-
   function toggleClientMenu(event: MouseEvent) {
     event.stopPropagation();
-    versionOpen = false;
     branchOpen = false;
     configOpen = false;
     clientMenuOpen = !clientMenuOpen;
@@ -588,7 +575,6 @@
   function toggleConfig(event: MouseEvent) {
     event.stopPropagation();
     branchOpen = false;
-    versionOpen = false;
     configOpen = !configOpen;
   }
 
@@ -630,7 +616,6 @@
       subscriptionDirty = false;
     }
     branchOpen = false;
-    versionOpen = false;
     clientMenuOpen = false;
     configOpen = false;
     profileOpen = true;
@@ -887,12 +872,18 @@
   async function startLaunchProgress(targetGame: Game, versionToLaunch: string, configIdToLaunch: number | null, appid: number | null) {
     try {
       if (!hasTauriRuntime()) throw new Error('Launch is available in the desktop app.');
-      await withProgress(() => invoke('download_and_launch_version', {
+      const result = await withProgress(() => invoke<{ launched_at: number; history_error: string | null }>('download_and_launch_version', {
         tag: versionToLaunch, configId: configIdToLaunch, appid, game: targetGame
       }), (value) => { progress = value; });
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = result.launched_at;
+      currentTimestamp = Math.floor(Date.now() / 1000);
       if (targetGame === 'cs2') lastLaunchCs2 = nowSec;
       else lastLaunchCsgo = nowSec;
+      if (result.history_error) {
+        notice = { title: 'Loaded; history could not be saved', message: errorMessage(result.history_error) };
+        view = 'details';
+        return;
+      }
       closeTimer = window.setTimeout(() => {
         void appWindow?.close().catch((error) => console.warn('Failed to close window', error));
       }, 1000);
@@ -901,8 +892,8 @@
       notice = { title: 'Cannot load', message: friendlyFailure(errorMessage(error)) };
       view = 'details';
       progress = 0;
-      if (hasTauriRuntime()) {
-        try { await invoke('kill_background_processes'); }
+      if (hasTauriRuntime() && targetGame === 'csgo') {
+        try { await invoke('cancel_launch'); }
         catch (cleanupError) { console.warn('Failed to clean up background processes', cleanupError); }
       }
     } finally {
@@ -919,7 +910,6 @@
       void persistPreferences();
     }
     branchOpen = false;
-    versionOpen = false;
     clientMenuOpen = false;
     configOpen = false;
     profileOpen = false;
@@ -942,31 +932,6 @@
     const minute = date.getMinutes().toString().padStart(2, '0');
 
     return `${day}.${month}.${year} ${hour}:${minute}`;
-  }
-
-  function formatLastLaunch(timestamp: number | null | undefined, _ticker: number = currentTimestamp): string {
-    if (!timestamp || timestamp <= 0) {
-      return 'Never';
-    }
-    const diff = Math.max(0, _ticker - timestamp);
-
-    if (diff < 60) {
-      return 'Just now';
-    }
-    if (diff < 3600) {
-      const m = Math.floor(diff / 60);
-      return `${m} m ago`;
-    }
-    if (diff < 86400) {
-      const h = Math.floor(diff / 3600);
-      return `${h} h ago`;
-    }
-    if (diff < 86400 * 30) {
-      const d = Math.floor(diff / 86400);
-      return `${d} d ago`;
-    }
-    const mo = Math.floor(diff / (86400 * 30));
-    return `${mo} mo ago`;
   }
 
   function parseChangelog(value: string | undefined) {
@@ -1073,7 +1038,7 @@
   <title>{interfacePreview ? 'Loader interface preview' : 'Neverlose Launcher'}</title>
 </svelte:head>
 
-{#if branchOpen || versionOpen || clientMenuOpen || configOpen || profileOpen}
+{#if branchOpen || clientMenuOpen || configOpen || profileOpen}
   <button class="click-away" aria-label="Close menu" onclick={closeBranchFromBackdrop}></button>
 {/if}
 
@@ -1134,11 +1099,11 @@
         </button>
 
         <div class="profile-content">
-          <button class="avatar profile-popout-avatar" aria-label="Change profile image" aria-busy={avatarSaving} disabled={settingsPending || avatarSaving} onclick={chooseAvatar}>
+          <button class="avatar profile-popout-avatar" aria-label="Change profile image" title="Change profile image" aria-busy={avatarSaving} disabled={settingsPending || avatarSaving} onclick={chooseAvatar}>
             {#if avatarDataUrl}
               <img src={avatarDataUrl} alt="" draggable="false" />
             {/if}
-            <span>{avatarSaving ? 'Saving…' : 'Change'}</span>
+            <span class="avatar-change" aria-hidden="true">{avatarSaving ? 'Saving…' : 'Change'}</span>
           </button>
           <input
             bind:this={avatarInput}
@@ -1191,9 +1156,6 @@
             </div>
           </div>
 
-          <div class="profile-save-status" role="status" aria-live="polite">
-            {settingsPending ? 'Loading settings…' : avatarSaving ? 'Saving photo…' : profileSaving || themeSaving ? 'Saving changes…' : 'Changes save automatically'}
-          </div>
           {#if avatarError || profileError || themeError}
             <p class="profile-error" role="alert">{avatarError || profileError || themeError}</p>
           {/if}
@@ -1208,9 +1170,7 @@
       <section class="subscriptions" data-tauri-drag-region aria-label="Subscriptions">
         <h1 data-tauri-drag-region>Subscriptions</h1>
         <p data-tauri-drag-region role="status">
-          {#if interfacePreview}Interface preview
-          {:else if updatesPending}Checking for updates…
-          {:else if updateFailed}Could not refresh updates <button type="button" onclick={() => { void refreshUpdates(); void detectInstalledGames(); }}>Retry</button>
+          {#if updateFailed}Could not refresh updates <button type="button" onclick={() => { void refreshUpdates(); void detectInstalledGames(); }}>Retry</button>
           {:else}Available subscriptions{/if}
         </p>
 
@@ -1277,46 +1237,13 @@
 
              <div class="detail-body">
                 <div class="metadata">
-                  {#if game === 'cs2'}
-                    <p><span class="label">Branch:</span> <span class="value">Release</span></p>
-                  {:else}
-                    <div class="metadata-row">
-                      <span class="label">Software:</span>
-                      <div class="metadata-dropdown-wrap">
-                        <button
-                          type="button"
-                          class="metadata-trigger version-trigger"
-                          class:active={versionOpen}
-                          onclick={toggleVersion}
-                        >
-                          <span>{selectedVersion === 'v2' ? 'Gamesense' : 'Neverlose'}</span>
-                        </button>
-                        {#if versionOpen}
-                          <div class="metadata-menu">
-                            {#each CSGO_RELEASES as ver}
-                              <button
-                                type="button"
-                                class:selected={ver.tag === selectedVersion}
-                                onclick={() => selectVersion(ver.tag)}
-                              >
-                                {ver.name}
-                              </button>
-                            {/each}
-                          </div>
-                        {/if}
-                      </div>
-                    </div>
-                    <p>
-                      <span class="label">Branch:</span>
-                      <span class="value">{selectedVersion === 'v1' ? 'Release' : 'Beta'}</span>
-                    </p>
-                  {/if}
-                  <p><span class="label">Updated:</span> <span class="value">{updatesPending ? 'Checking…' : updatedAtLabel}</span></p>
+                  <p><span class="label">Branch:</span> <span class="value">Release</span></p>
+                  <p><span class="label">Updated:</span> <span class="value">{updatedAtLabel}</span></p>
                   <p><span class="label">License until:</span> <span class="value">{subscriptionExpired ? 'Expired' : subscriptionExpiresAt === null ? 'Lifetime' : `in ${remainingDays} ${remainingDays === 1 ? 'day' : 'days'}`}</span></p>
                   {#if game === 'cs2'}
-                    <p><span class="label">Last launch:</span> <span class="value">{formatLastLaunch(lastLaunchCs2)}</span></p>
+                    <p><span class="label">Last launch:</span> <span class="value">{formatLastLaunch(lastLaunchCs2, currentTimestamp)}</span></p>
                   {:else}
-                    <p><span class="label">Last launch:</span> <span class="value">{formatLastLaunch(lastLaunchCsgo)}</span></p>
+                    <p><span class="label">Last launch:</span> <span class="value">{formatLastLaunch(lastLaunchCsgo, currentTimestamp)}</span></p>
                   {/if}
                 </div>
 
@@ -1448,6 +1375,8 @@
     letter-spacing: inherit;
   }
   :global(input), :global(textarea) { font-variant-numeric: tabular-nums; }
+  :global(button:focus), :global(button:focus-visible),
+  :global(a:focus), :global(a:focus-visible) { outline: none !important; }
 
   :global(:root) {
     --ease-smooth: cubic-bezier(.22, 1, .36, 1);
@@ -1661,21 +1590,33 @@
     box-shadow: inset 0 0 0 1px var(--nl-border);
   }
 
-  .profile-popout-avatar::before {
-    content: "";
-    @apply absolute inset-0 z-[1] rounded-full bg-black/0 transition-colors duration-150 ease-in-out;
+  .profile-popout-avatar:hover {
+    box-shadow: inset 0 0 0 1px var(--nl-border);
   }
 
-  .profile-popout-avatar span {
-    @apply absolute inset-x-0 bottom-0 z-[2] translate-y-full bg-black/[0.72] pt-[5px] pb-[7px] text-center text-[10px] font-medium leading-none text-white transition-transform duration-[170ms] ease-in-out;
+  .profile-popout-avatar .avatar-change {
+    position: absolute;
+    inset-inline: 0;
+    bottom: 0;
+    padding: 6px 0 8px;
+    background: rgb(0 0 0 / 72%);
+    color: white;
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1;
+    text-align: center;
+    pointer-events: none;
+    visibility: hidden;
+    opacity: 0;
+    transform: translateY(100%);
+    transition: transform 130ms ease, opacity 130ms ease, visibility 0s 130ms;
   }
 
-  .profile-popout-avatar:hover::before {
-    @apply bg-black/[0.28];
-  }
-
-  .profile-popout-avatar:hover span {
-    @apply translate-y-0;
+  .profile-popout-avatar:hover:not(:disabled) .avatar-change {
+    visibility: visible;
+    opacity: 1;
+    transform: translateY(0);
+    transition-delay: 0s;
   }
 
   .avatar-file {
@@ -1758,9 +1699,7 @@
   .theme-options button.selected { color: var(--nl-button-active-text); background: var(--nl-button); }
   .theme-options button:focus-visible { outline: 2px solid var(--nl-link-active); outline-offset: 2px; }
   .theme-swatch { width: 9px; height: 9px; border: 1px solid var(--nl-border-strong); border-radius: 50%; }
-  .profile-save-status { margin-top: 10px; min-height: 14px; color: var(--nl-text-preview); text-align: center; font-size: 11px; }
   .profile-popout-avatar:disabled { cursor: wait; }
-  .profile-popout-avatar:disabled span { transform: translateY(0); }
 
   .profile-error {
     @apply mt-[7px] mb-0 max-h-[30px] overflow-y-auto text-center text-[11px] leading-[1.35] text-[var(--nl-error)];
@@ -1961,12 +1900,6 @@
     @apply mb-[3px];
   }
 
-  .metadata-row {
-    @apply relative mb-[3px] flex items-center text-[13px] font-light;
-    min-height: 24px;
-    line-height: 1;
-  }
-
   .metadata .label {
     @apply flex-none font-light text-[var(--nl-active-text)];
     line-height: 1;
@@ -1975,123 +1908,6 @@
   .metadata .value {
     @apply ml-1 font-medium text-[var(--nl-link-active)];
     line-height: 1;
-  }
-
-  .metadata-dropdown-wrap {
-    @apply relative inline-flex items-center;
-    margin-left: 6px;
-  }
-
-  .metadata-trigger {
-    @apply m-0 inline-flex items-center gap-1.5 h-[22px] max-w-[150px] rounded-[5px] bg-transparent px-[7px] py-0 text-left font-medium text-[var(--nl-link-active)];
-    border: 1px solid var(--nl-border);
-    box-shadow: none;
-    font: inherit;
-    font-size: 13px;
-    font-weight: 500;
-    line-height: 1;
-    margin-left: 6px;
-    margin-top: 0;
-  }
-
-  .metadata-dropdown-wrap .metadata-trigger {
-    margin-left: 0;
-  }
-
-  .metadata-trigger:focus {
-    outline: none;
-  }
-
-  .metadata-trigger:focus-visible {
-    outline: 1px solid color-mix(in srgb, var(--nl-button-active), transparent 45%);
-    outline-offset: 1px;
-  }
-
-  .metadata-trigger span:last-child {
-    @apply overflow-hidden text-ellipsis whitespace-nowrap;
-    display: inline-block;
-    line-height: 1;
-    transform: translateY(0.5px);
-  }
-
-  .metadata-trigger:hover {
-    border-color: transparent;
-    box-shadow: inset 0 0 0 1px transparent;
-    background: color-mix(in srgb, var(--nl-button-active), transparent 50%);
-    color: var(--nl-active-text);
-  }
-
-  .metadata-trigger.active {
-    border-color: transparent;
-    box-shadow: inset 0 0 0 1px transparent;
-    background: var(--nl-button);
-    color: var(--nl-button-active-text);
-  }
-
-  .version-trigger {
-    max-width: 140px;
-    padding-left: 10px;
-    padding-right: 10px;
-    justify-content: center;
-    gap: 0;
-  }
-
-  .version-trigger span {
-    transform: none !important;
-  }
-
-  .metadata-menu {
-    @apply absolute left-0 top-[26px] z-[35] max-h-[116px] w-max min-w-[124px] max-w-[180px] overflow-auto rounded-[10px] py-1.5;
-    border: 1px solid var(--nl-border);
-    background: var(--nl-popup-bg-opaque);
-    animation: menu-in 190ms ease-in-out both;
-    box-shadow: none;
-    scrollbar-width: thin;
-    scrollbar-color: color-mix(in srgb, var(--nl-active-text), transparent 78%) transparent;
-    transform-origin: left top;
-    will-change: opacity, transform;
-  }
-
-  .metadata-menu button {
-    @apply relative isolate mx-0 flex items-center h-[26px] w-full overflow-hidden text-ellipsis whitespace-nowrap rounded-none border-0 bg-transparent px-[11px] py-0 text-left text-[13px] font-light text-[var(--nl-text-preview)];
-    transition: background 130ms ease-in-out, color 130ms ease-in-out, text-shadow 130ms ease-in-out;
-    line-height: 1;
-  }
-
-  .metadata-menu button::before {
-    @apply pointer-events-none absolute inset-y-0 left-2 right-2 z-[-1] rounded-[5px] opacity-0;
-    content: "";
-    background: var(--nl-selection);
-    transition: opacity 130ms ease-in-out;
-  }
-
-  .metadata-menu button:hover {
-    color: color-mix(in srgb, var(--nl-active-text), var(--nl-text-preview) 50%);
-    background: transparent;
-    text-shadow: none;
-  }
-
-  .metadata-menu button:hover::before {
-    @apply opacity-50;
-  }
-
-  .metadata-menu button:active {
-    color: var(--nl-active-text);
-  }
-
-  .metadata-menu .selected,
-  .metadata-menu .selected:hover {
-    color: var(--nl-active-text);
-    text-shadow: none;
-  }
-
-  .metadata-menu button:active::before,
-  .metadata-menu .selected:active::before {
-    @apply opacity-100;
-  }
-
-  .metadata-menu button:disabled {
-    @apply pointer-events-none text-[var(--nl-text-preview)] opacity-[0.58];
   }
 
   .changelog {
@@ -2299,6 +2115,7 @@
   .warning-symbol svg { width:27px; height:27px; stroke-width:1.5; }
   .notice { position:absolute; z-index:50; left:50%; top:50%; transform:translate(-50%,-50%); width:270px; box-sizing:border-box; padding:21px 18px; display:grid; justify-items:center; gap:11px; text-align:center; border:1px solid var(--nl-border-strong); border-radius:10px; background:var(--nl-popup-bg-opaque); }
   .notice p { margin:0; color:var(--nl-text); font-size:12px; line-height:1.45; }
+  .notice button { border:0; border-radius:5px; background:var(--nl-button); color:var(--nl-button-active-text); padding:6px 16px; cursor:pointer; }
   .load { transition: background 130ms ease-in-out, box-shadow 130ms ease-in-out; }
   .load:focus-visible { outline: 2px solid var(--nl-link-active); outline-offset: 3px; }
   .footer-links a:focus-visible { outline: 1px solid var(--nl-link-active); outline-offset: 4px; border-radius: 2px; }

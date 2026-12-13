@@ -84,23 +84,33 @@ pub async fn load_git_metadata(game: Option<String>) -> Result<downloader::Launc
 
 #[tauri::command]
 pub async fn download_and_launch_version(
+    app: AppHandle,
     tag: String,
     config_id: Option<i32>,
     appid: i32,
     game: Option<String>,
-) -> Result<(), LauncherError> {
+) -> Result<LaunchResult, LauncherError> {
     let _guard = LAUNCH_LOCK.try_lock().map_err(|_| LauncherError::Validation("a launch is already in progress".into()))?;
-    if let Some(g) = game {
-        if g.eq_ignore_ascii_case("cs2") {
-            return downloader::download_and_launch_cs2(tag).await;
-        }
+    let target = game.as_deref().unwrap_or("csgo");
+    if target.eq_ignore_ascii_case("cs2") {
+        downloader::download_and_launch_cs2(tag).await?;
+    } else if target.eq_ignore_ascii_case("csgo") {
+        downloader::download_and_launch_version(app, tag, config_id, appid).await?;
+    } else {
+        return Err(LauncherError::Validation("Unknown game".into()));
     }
-    downloader::download_and_launch_version(tag, config_id, appid).await
+    let launched_at = crate::subscription::now()?;
+    let history_error = theme::record_game_launch(&target.to_ascii_lowercase(), launched_at).await.err().map(|error| error.to_string());
+    Ok(LaunchResult { launched_at, history_error })
 }
 
+#[derive(serde::Serialize)]
+pub struct LaunchResult { pub launched_at: u64, pub history_error: Option<String> }
+
 #[tauri::command]
-pub fn kill_background_processes() -> Result<(), LauncherError> {
-    downloader::kill_background_processes()
+pub fn cancel_launch() -> Result<(), LauncherError> {
+    crate::csgo::request_stop();
+    Ok(())
 }
 
 #[tauri::command]

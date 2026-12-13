@@ -1,36 +1,40 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use serde::{Deserialize, Serialize};
 use crate::error::LauncherError;
 use crate::steam;
 use crate::theme;
 use crate::state;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 const GITHUB_RELEASE_BY_TAG_URL: &str =
     "https://api.github.com/repos/vpskvd/ksamfjlwken/releases/tags";
-const GITHUB_CSGO_V2_RELEASES_URL: &str =
-    "https://api.github.com/repos/vpskvd/potehwjbn/releases";
-const GITHUB_CSGO_V2_RELEASE_BY_TAG_URL: &str =
-    "https://api.github.com/repos/vpskvd/potehwjbn/releases/tags";
 const GITHUB_CS2_RELEASE_BY_TAG_URL: &str =
     "https://api.github.com/repos/fuwaes/aaasdsda/releases/tags";
 const GITHUB_CS2_RELEASES_URL: &str =
     "https://api.github.com/repos/fuwaes/aaasdsda/releases";
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CSGO_V1_DLL_ASSET: &str = "neverlose.dll";
+// Origin: public v1 asset metadata checked 2026-12-13. This is the exact build
+// whose existing-allocation contract is verified in payload_compat.rs.
+const CSGO_V1_DLL_URL: &str = "https://github.com/vpskvd/ksamfjlwken/releases/download/v1/neverlose.dll";
+
+async fn ensure_csgo_asset(client: &reqwest::Client, target: &Path) -> Result<(), LauncherError> {
+    let asset = GithubAsset {
+        name: CSGO_V1_DLL_ASSET.into(), browser_download_url: CSGO_V1_DLL_URL.into(),
+        size: crate::payload_compat::WRAPPER_SIZE,
+        digest: Some(format!("sha256:{}", crate::payload_compat::WRAPPER_SHA256)),
+    };
+    install_asset(client, &asset, github_asset_url(CSGO_V1_DLL_URL)?, target,
+        crate::payload_compat::WRAPPER_SHA256).await
+}
 
 pub async fn seed_public_sources(sources: &crate::channel::Sources) -> Result<(), LauncherError> {
-    for (url, releases) in [(GITHUB_CS2_RELEASES_URL, &sources.cs2), (GITHUB_CSGO_V2_RELEASES_URL, &sources.csgo_gamesense)] {
-        crate::http_cache::seed_public_json(url, serde_json::to_string(releases)?).await?;
+    crate::http_cache::seed_public_json(GITHUB_CS2_RELEASES_URL, serde_json::to_string(&sources.cs2)?).await?;
+    for release in sources.csgo_neverlose.iter().filter(|release| release.tag_name == "v1") {
+        crate::http_cache::seed_public_json(&format!("{GITHUB_RELEASE_BY_TAG_URL}/v1"), serde_json::to_string(release)?).await?;
     }
     Ok(())
 }
-
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GithubRelease {
@@ -75,10 +79,6 @@ pub struct LauncherAsset {
     pub name: String,
     pub url: String,
     pub size: u64,
-}
-
-fn is_valid_non_empty_file(path: &Path) -> bool {
-    path.is_file() && std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
 }
 
 pub fn github_client() -> Result<reqwest::Client, LauncherError> {
@@ -143,66 +143,13 @@ pub(crate) async fn live_github_text(client: &reqwest::Client, url: reqwest::Url
 
 pub async fn load_git_metadata() -> Result<LauncherGitMetadata, LauncherError> {
     let client = github_client()?;
-    let mut stable = vec![LauncherVersion {
-        tag: "v1".to_string(),
-        name: "Neverlose".to_string(),
-        changelog: "Neverlose for Counter-Strike: Global Offensive Legacy.".to_string(),
-        updated_at: String::new(),
-        url: String::new(),
-        assets: vec![],
-    }];
-    let mut nightly = Vec::new();
-
-    // The v1 assets are resolved on demand when starting CS:GO.
-    let v2_releases = crate::http_cache::get_json::<Vec<GithubRelease>>(&client, GITHUB_CSGO_V2_RELEASES_URL, 0).await.unwrap_or_default();
-
-    for release in v2_releases.into_iter().filter(|r| !r.draft) {
-        let display_name = "Gamesense".to_string();
-        let changelog = if release.body.as_deref().unwrap_or("").trim().is_empty() {
-            "Gamesense for Counter-Strike: Global Offensive Legacy.".to_string()
-        } else {
-            release.body.unwrap_or_default()
-        };
-
-        let version = LauncherVersion {
-            name: display_name,
-            tag: release.tag_name,
-            changelog,
-            updated_at: release.updated_at,
-            url: release.html_url,
-            assets: release
-                .assets
-                .into_iter()
-                .map(|asset| LauncherAsset {
-                    name: asset.name,
-                    url: asset.browser_download_url,
-                    size: asset.size,
-                })
-                .collect(),
-        };
-
-        if release.prerelease {
-            nightly.push(version);
-        } else {
-            stable.push(version);
-        }
-    }
-
-    if !stable.iter().any(|version| version.tag == "v2") {
-        stable.push(LauncherVersion {
-            tag: "v2".to_string(),
-            name: "Gamesense".to_string(),
-            changelog: "Gamesense for Counter-Strike: Global Offensive Legacy.".to_string(),
-            updated_at: String::new(),
-            url: "https://github.com/vpskvd/potehwjbn/releases/tag/v2".to_string(),
-            assets: vec![],
-        });
-    }
-
-    Ok(LauncherGitMetadata {
-        releases: stable,
-        nightlies: nightly,
-    })
+    let release: GithubRelease = crate::http_cache::get_json(&client, &format!("{GITHUB_RELEASE_BY_TAG_URL}/v1"), 0).await?;
+    Ok(LauncherGitMetadata { releases: vec![LauncherVersion {
+        tag: "v1".into(), name: "Neverlose".into(), changelog: release.body.unwrap_or_default(),
+        updated_at: release.updated_at, url: release.html_url,
+        assets: release.assets.into_iter().filter(|asset| asset.name.eq_ignore_ascii_case(CSGO_V1_DLL_ASSET))
+            .map(|asset| LauncherAsset { name: asset.name, url: asset.browser_download_url, size: asset.size }).collect(),
+    }], nightlies: vec![] })
 }
 
 pub fn version_install_dir(tag: &str) -> Result<PathBuf, LauncherError> {
@@ -215,164 +162,26 @@ pub fn version_install_dir(tag: &str) -> Result<PathBuf, LauncherError> {
 }
 
 pub async fn download_and_launch_version(
-    tag: String,
-    config_id: Option<i32>,
-    appid: i32,
+    app: tauri::AppHandle, tag: String, config_id: Option<i32>, appid: i32,
 ) -> Result<(), LauncherError> {
-    if !matches!(tag.as_str(), "v1" | "v2") {
-        return Err(LauncherError::Validation("unknown CS:GO version".to_string()));
+    if tag != "v1" { return Err(LauncherError::Validation("Unknown CS:GO version".into())); }
+    if crate::csgo::active() { return Err(LauncherError::Validation("A CS:GO session is already active".into())); }
+    if let Some(pid) = crate::injector::find_csgo_pid()? {
+        if crate::injector::already_loaded(pid)? {
+            return Err(LauncherError::Validation("Neverlose is already loaded; close CS:GO completely before loading again".into()));
+        }
     }
-
+    if crate::channel::load().await.document.games.csgo.outdated {
+        return Err(LauncherError::Validation("This game is OUTDATED. Wait for the next update.".into()));
+    }
     let install_dir = version_install_dir(&tag)?;
-    tokio::fs::create_dir_all(&install_dir)
-        .await
-        .map_err(|error| LauncherError::Io(format!("failed to create {}: {error}", install_dir.display())))?;
-
-    #[cfg(windows)]
-    let _ = kill_background_processes();
-
-    // v2 (Skeet for CS:GO Legacy)
-    if tag.eq_ignore_ascii_case("v2") {
-        let channel_release = crate::channel::release_for("csgo").await?;
-        let use_channel = channel_release.applies_to_csgo(&tag);
-        crate::prerequisites::ensure_helper_runtime("x86").await?;
-        let client = github_client()?;
-        let release = fetch_release_by_tag(&client, GITHUB_CSGO_V2_RELEASE_BY_TAG_URL, &tag).await?;
-        let checksums = load_checksums(&client, &release).await?;
-        if use_channel { crate::channel::install(&channel_release, &install_dir.join("skeet.dll")).await?; }
-        else { ensure_asset(&client, &release, "skeet.dll", &install_dir.join("skeet.dll"), &checksums).await?; }
-        ensure_asset(&client, &release, "skeet-injector.exe", &install_dir.join("skeet-injector.exe"), &checksums).await?;
-
-        // Directly launch csgo.exe if not already running (never use Steam protocol 730/option2 which starts CS2)
-        let is_running = steam::is_csgo_running();
-        let legacy_standalone = steam::find_game_install_path("csgo legacy");
-        let steam_csgo = steam::find_game_install_path("Counter-Strike Global Offensive");
-
-        let (game_dir, target_appid) = match (legacy_standalone, steam_csgo) {
-            (Some(standalone_dir), None) => (Some(standalone_dir), "4465480"),
-            (None, Some(steam_dir)) => (Some(steam_dir), "730"),
-            (Some(standalone_dir), Some(steam_dir)) => {
-                if appid == 4465480 {
-                    (Some(standalone_dir), "4465480")
-                } else {
-                    (Some(steam_dir), "730")
-                }
-            }
-            (None, None) => (None, "730"),
-        };
-
-        if !is_running {
-            if let Some(ref dir) = game_dir {
-                let csgo_exe = dir.join("csgo.exe");
-                if csgo_exe.exists() {
-                    let mut cmd = Command::new(&csgo_exe);
-                    cmd.args(["-steam", "-insecure", "-novid"]);
-                    cmd.current_dir(dir);
-                    cmd.env("SteamAppId", target_appid);
-                    cmd.env("SteamGameId", target_appid);
-                    crate::lua_env::configure(&mut cmd, Some(dir))?;
-                    #[cfg(windows)]
-                    cmd.creation_flags(0x01000000);
-                    cmd.spawn().map_err(|error| LauncherError::System(format!("failed to launch csgo.exe: {error}")))?;
-                }
-            }
-        }
-
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-        let mut injector_cmd = Command::new(install_dir.join("skeet-injector.exe"));
-        injector_cmd.arg("-vac");
-        injector_cmd.current_dir(&install_dir);
-        crate::lua_env::configure(&mut injector_cmd, game_dir.as_deref())?;
-        #[cfg(windows)]
-        injector_cmd.creation_flags(CREATE_NO_WINDOW | 0x01000000);
-        injector_cmd
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| LauncherError::System(format!("failed to launch skeet-injector.exe: {e}")))?;
-
-        let _ = theme::record_game_launch("csgo").await;
-        return Ok(());
-    }
-
-    crate::prerequisites::ensure_helper_runtime("x64").await?;
-    // The server is x64, but injector.exe and neverlose.dll are x86.
+    let dll = install_dir.join(CSGO_V1_DLL_ASSET);
     crate::prerequisites::ensure_helper_runtime("x86").await?;
-    ensure_local_certificates(&install_dir).await?;
     let client = github_client()?;
-    let release = fetch_release_by_tag(&client, GITHUB_RELEASE_BY_TAG_URL, &tag).await?;
-    let checksums = load_checksums(&client, &release).await?;
-    for name in ["neverlose-server.exe", "injector.exe", CSGO_V1_DLL_ASSET] {
-        ensure_asset(&client, &release, name, &install_dir.join(name), &checksums).await?;
-    }
-    let cloud_dir = theme::nl_cloud_path()?;
-
-    let is_running = steam::is_csgo_running();
-
-    let legacy_standalone = steam::find_game_install_path("csgo legacy");
-    let steam_csgo = steam::find_game_install_path("Counter-Strike Global Offensive");
-
-    let (headless_choice, game_dir) = if is_running {
-        // Choice 3: Scan for running csgo.exe and inject
-        (3, None)
-    } else {
-        match (legacy_standalone, steam_csgo) {
-            (Some(standalone_dir), None) => {
-                // Only CS:GO Legacy Standalone is installed (AppID 4465480)
-                (1, Some(standalone_dir))
-            }
-            (None, Some(steam_dir)) => {
-                // Only regular CS:GO Beta Branch is installed (AppID 730)
-                (2, Some(steam_dir))
-            }
-            (Some(standalone_dir), Some(steam_dir)) => {
-                // Both installed: if requested choice or appid is 4465480, use standalone; else Steam beta branch
-                if appid == 4465480 {
-                    (1, Some(standalone_dir))
-                } else {
-                    (2, Some(steam_dir))
-                }
-            }
-            (None, None) => (2, None),
-        }
-    };
-
-    tokio::fs::create_dir_all(&cloud_dir)
-        .await
-        .map_err(|error| LauncherError::Io(format!("failed to create {}: {error}", cloud_dir.display())))?;
-
-    state::refresh_lua_revisions(&cloud_dir).await?;
-    crate::cloud_link::prepare(&install_dir, &cloud_dir).await?;
-    let mut server = spawn_server_hidden(
-        &install_dir.join("neverlose-server.exe"),
-        &install_dir,
-        &cloud_dir,
-        config_id,
-    )?;
-
-    if let Err(error) = crate::helper_process::wait_for_server(&mut server, &install_dir).await {
-        let _ = server.kill();
-        let _ = server.wait();
-        return Err(error);
-    }
-
-    let mut injector = match spawn_injector_headless(&install_dir.join("injector.exe"), &install_dir, &cloud_dir, headless_choice, game_dir) {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = server.kill();
-            let _ = server.wait();
-            return Err(error);
-        }
-    };
-    if let Err(error) = crate::helper_process::wait_for_injector(&mut injector, &mut server, &install_dir).await {
-        let _ = injector.kill();
-        let _ = injector.wait();
-        let _ = server.kill();
-        let _ = server.wait();
-        return Err(error);
-    }
-    let _ = theme::record_game_launch("csgo").await;
-
+    ensure_csgo_asset(&client, &dll).await?;
+    let cloud = theme::nl_cloud_path()?;
+    tokio::fs::create_dir_all(&cloud).await?;
+    crate::csgo::launch(app, cloud, dll, appid, config_id).await?;
     Ok(())
 }
 
@@ -483,7 +292,7 @@ async fn install_asset(client: &reqwest::Client, asset: &GithubAsset, url: reqwe
     state::atomic_write(target, &bytes).await.map_err(|error| {
         if asset.name.eq_ignore_ascii_case("payload.dll") {
             LauncherError::Io(format!("could not replace CS2 payload.dll; close CS2 completely and retry. {error}"))
-        } else if asset.name.eq_ignore_ascii_case(CSGO_V1_DLL_ASSET) || asset.name.eq_ignore_ascii_case("skeet.dll") {
+        } else if asset.name.eq_ignore_ascii_case(CSGO_V1_DLL_ASSET) {
             LauncherError::Io(format!("could not replace {}; close CS:GO completely and retry. {error}", asset.name))
         } else { error }
     })
@@ -495,132 +304,6 @@ fn verify_download(asset: &GithubAsset, bytes: &[u8], expected: &str) -> Result<
         return Err(LauncherError::Validation(format!("downloaded {} failed size/SHA256 verification; existing file preserved", asset.name)));
     }
     Ok(())
-}
-
-async fn ensure_local_certificates(install_dir: &Path) -> Result<(), LauncherError> {
-    let target = install_dir.join("certs");
-    if ["cert.pem", "key.pem"].iter().all(|name| is_valid_non_empty_file(&target.join(name))) {
-        return Ok(());
-    }
-    // The server generates a fresh localhost certificate/key pair on first start.
-    // An explicit directory remains an optional compatibility override.
-    let Some(source) = std::env::var_os("NL_CERTS_PATH").map(PathBuf::from) else { return Ok(()); };
-    if !source.is_absolute() || !["cert.pem", "key.pem"].iter().all(|name| is_valid_non_empty_file(&source.join(name))) {
-        return Err(LauncherError::Validation("NL_CERTS_PATH must point to an absolute directory with non-empty cert.pem and key.pem".into()));
-    }
-    tokio::fs::create_dir_all(&target).await?;
-    for name in ["cert.pem", "key.pem"] {
-        state::atomic_write(&target.join(name), &tokio::fs::read(source.join(name)).await?).await?;
-    }
-    Ok(())
-}
-
-pub fn kill_background_processes() -> Result<(), LauncherError> {
-    #[cfg(windows)]
-    {
-        let mut cmd1 = Command::new("taskkill");
-        cmd1.args(["/im", "injector.exe", "/f"]);
-        cmd1.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd1.status();
-
-        let mut cmd2 = Command::new("taskkill");
-        cmd2.args(["/im", "neverlose-server.exe", "/f"]);
-        cmd2.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd2.status();
-
-        let mut cmd3 = Command::new("taskkill");
-        cmd3.args(["/im", "skeet-injector.exe", "/f"]);
-        cmd3.creation_flags(CREATE_NO_WINDOW);
-        let _ = cmd3.status();
-    }
-    Ok(())
-}
-
-#[allow(dead_code)]
-fn spawn_hidden(exe: &Path, working_dir: &Path) -> Result<(), LauncherError> {
-    let mut command = Command::new(exe);
-    command.current_dir(working_dir);
-
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW | 0x01000000);
-
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| LauncherError::System(format!("failed to launch {}: {error}", exe.display())))
-}
-
-fn spawn_injector_headless(
-    exe: &Path,
-    working_dir: &Path,
-    cloud_dir: &Path,
-    choice: i32,
-    game_dir: Option<PathBuf>,
-) -> Result<std::process::Child, LauncherError> {
-    let mut command = Command::new(exe);
-    command.current_dir(working_dir);
-    command.env("NL_CLOUD_PATH", cloud_dir);
-    command.env("INJECTOR_HEADLESS", choice.to_string());
-    if let Some(dir) = game_dir {
-        command.env("INJECTOR_GAME_DIR", dir);
-    }
-
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW | 0x01000000);
-
-    crate::helper_process::configure_logs(&mut command, working_dir, "injector")?;
-    command
-        .spawn()
-        .map_err(|error| LauncherError::System(format!("failed to launch injector: {error}")))
-}
-
-fn spawn_server_hidden(
-    exe: &Path,
-    working_dir: &Path,
-    cloud_dir: &Path,
-    config_id: Option<i32>,
-) -> Result<std::process::Child, LauncherError> {
-    let mut command = Command::new(exe);
-    command.current_dir(working_dir);
-    command.env("NL_CLOUD_PATH", cloud_dir);
-    // Keep inherited developer overrides from disabling TLS or redirecting keys.
-    command.env("WS_TLS", "true");
-    command.env("TLS_CERT", working_dir.join("certs/cert.pem"));
-    command.env("TLS_KEY", working_dir.join("certs/key.pem"));
-    command.env("RUST_LOG", "info");
-    if let Some(config_id) = config_id {
-        command.args(["--boot-config", &config_id.to_string()]);
-    }
-
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW | 0x01000000);
-
-    crate::helper_process::configure_logs(&mut command, working_dir, "server")?;
-    command
-        .spawn()
-        .map_err(|error| LauncherError::System(format!("failed to launch {}: {error}", exe.display())))
-}
-
-#[allow(dead_code)]
-pub fn is_legacy_version(tag: &str) -> bool {
-    let clean_tag = tag.trim_start_matches('v');
-    let parts: Vec<&str> = clean_tag.split('.').collect();
-    if parts.is_empty() {
-        return false;
-    }
-    if let Ok(major) = parts[0].parse::<i32>() {
-        if major < 1 {
-            return true;
-        }
-        if major == 1 && parts.len() > 1 {
-            if let Ok(minor) = parts[1].parse::<i32>() {
-                if minor < 1 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 pub async fn load_cs2_git_metadata() -> Result<LauncherGitMetadata, LauncherError> {
@@ -698,7 +381,6 @@ pub async fn download_and_launch_cs2(tag: String) -> Result<(), LauncherError> {
     // Inject payload.dll
     tokio::task::spawn_blocking(move || steam::inject_dll_into_process(cs2_pid, &target_dll))
         .await.map_err(|error| LauncherError::System(format!("CS2 loader task failed: {error}")))??;
-    let _ = theme::record_game_launch("cs2").await;
 
     Ok(())
 }
@@ -710,6 +392,17 @@ mod integrity_tests {
     use sha2::{Digest, Sha256};
     fn asset(digest: Option<String>) -> GithubAsset {
         GithubAsset { name: "test.bin".into(), browser_download_url: "https://example.invalid/test.bin".into(), size: 4, digest }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires NL_TEST_NEVERLOSE_DLL; verifies a cache hit with no usable network URL"]
+    async fn inspected_csgo_cache_does_not_depend_on_github_api() {
+        let path = std::env::var_os("NL_TEST_NEVERLOSE_DLL").expect("NL_TEST_NEVERLOSE_DLL is required");
+        let asset = GithubAsset { name: CSGO_V1_DLL_ASSET.into(), browser_download_url: CSGO_V1_DLL_URL.into(),
+            size: crate::payload_compat::WRAPPER_SIZE, digest: None };
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_millis(100)).build().unwrap();
+        install_asset(&client, &asset, reqwest::Url::parse("file:///network-must-not-be-used").unwrap(),
+            Path::new(&path), crate::payload_compat::WRAPPER_SHA256).await.unwrap();
     }
     #[test]
     fn missing_or_conflicting_hash_is_rejected() {

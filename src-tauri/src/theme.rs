@@ -139,11 +139,10 @@ pub async fn read_launcher_settings() -> Result<LauncherSettings, LauncherError>
         Some(_) => format!("{subscription_days} days"),
     };
 
-    let last_launch_cs2 = state
-        .last_launch_cs2
-        .or_else(read_cs2_last_launch_fallback);
-
-    let last_launch_csgo = state.last_launch_csgo;
+    let history = crate::launch_history::load(&cloud,
+        state.last_launch_cs2.or_else(read_cs2_last_launch_fallback), state.last_launch_csgo).await?;
+    let last_launch_cs2 = history.cs2;
+    let last_launch_csgo = history.csgo;
 
     Ok(LauncherSettings {
         username: state.username,
@@ -294,11 +293,8 @@ fn read_cs2_last_launch_fallback() -> Option<u64> {
     crate::steam::read_steam_last_played(730)
 }
 
-pub async fn record_game_launch(game: &str) -> Result<(), LauncherError> {
-    let key = if game.eq_ignore_ascii_case("cs2") { "last_launch_cs2" } else { "last_launch_csgo" };
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| LauncherError::System(e.to_string()))?.as_secs();
-    state::update(&nl_cloud_path()?, |value| value[key] = serde_json::json!(now)).await
+pub async fn record_game_launch(game: &str, timestamp: u64) -> Result<(), LauncherError> {
+    crate::launch_history::record(&nl_cloud_path()?, game, timestamp).await
 }
 
 async fn write_subscription_metadata(cloud: &Path, expiry: Option<u64>) -> Result<(), LauncherError> {

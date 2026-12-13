@@ -1,0 +1,33 @@
+[package]
+name = "neverlose-server"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "neverlose_server"
+crate-type = ["rlib"]
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+base64 = "0.22"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+nl_parser = { path = "nl_parser" }
+uuid = { version = "1", features = ["v4"] }
+anyhow = "1"
+rmp-serde = "1"
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rcgen = "0.13"
+notify = { version = "7", default-features = false }
+indexmap = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[profile.release]
+strip = true
+lto = true

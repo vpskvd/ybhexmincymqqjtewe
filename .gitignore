@@ -39,6 +39,7 @@ Thumbs.db
 .diagnostics/
 dist/
 .vs/
+tests/native/out/
 src-tauri/certs/*.pem
 *.pfx
 *.p12

@@ -11,9 +11,10 @@ mod appearance;
 mod http_cache;
 mod channel;
 mod startup;
-mod lua_env;
-mod helper_process;
-mod cloud_link;
+mod csgo;
+mod injector;
+mod launch_history;
+mod payload_compat;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -30,6 +31,15 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if csgo::active() {
+                    api.prevent_close();
+                    csgo::hide_window();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::check_launcher_updates,
             commands::load_launcher_theme,
@@ -43,7 +53,7 @@ pub fn run() {
             commands::download_and_launch_version,
             commands::minimize_main_window,
             commands::close_main_window,
-            commands::kill_background_processes,
+            commands::cancel_launch,
             commands::detect_installed_games,
             commands::is_csgo_running,
             commands::is_cs2_running,

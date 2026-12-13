@@ -22,22 +22,22 @@ pub struct Release {
     pub size: u64,
     pub updated_at: String,
     pub outdated: bool,
-    pub software: String,
 }
 
-impl Release {
-    pub fn applies_to_csgo(&self, tag: &str) -> bool {
-        tag == "v2" && self.software == "v2" && !self.download_url.is_empty()
-    }
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Games {
+    pub cs2: Release,
+    // The former mixed CS:GO entry may point at a removed payload. Only the
+    // dedicated Neverlose key supplies its status; DLLs use the pinned v1 asset.
+    #[serde(rename(deserialize = "csgo_neverlose", serialize = "csgo"))]
+    pub csgo: Release,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Games { pub cs2: Release, pub csgo: Release }
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sources {
     pub cs2: Vec<downloader::GithubRelease>,
     pub csgo_neverlose: Vec<downloader::GithubRelease>,
-    pub csgo_gamesense: Vec<downloader::GithubRelease>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document { pub schema_version: u32, pub games: Games, #[serde(default)] pub sources: Option<Sources> }
@@ -48,8 +48,8 @@ pub struct ChannelStatus { pub document: Document, pub warning: Option<String> }
 pub fn raw_url(file: &str) -> String { format!("https://raw.githubusercontent.com/{REPOSITORY}/{BRANCH}/{file}") }
 
 pub fn validate_release(release: &Release, complete: bool) -> Result<(), LauncherError> {
-    if release.version.len() > 64 || release.changelog.len() > 16000 || !matches!(release.software.as_str(), "" | "v1" | "v2") {
-        return Err(LauncherError::Validation("Invalid version, changelog or CS:GO software".into()));
+    if release.version.len() > 64 || release.changelog.len() > 16000 {
+        return Err(LauncherError::Validation("Invalid version or changelog".into()));
     }
     if !release.download_url.is_empty() {
         downloader::github_asset_url(&release.download_url)?;
@@ -65,16 +65,14 @@ pub fn validate_release(release: &Release, complete: bool) -> Result<(), Launche
 pub fn validate(document: &Document) -> Result<(), LauncherError> {
     if document.schema_version != 1 { return Err(LauncherError::Validation("Unsupported update channel format".into())); }
     if let Some(sources) = &document.sources {
-        for releases in [&sources.cs2, &sources.csgo_neverlose, &sources.csgo_gamesense] {
+        for releases in [&sources.cs2, &sources.csgo_neverlose] {
             if releases.len() > 30 || releases.iter().any(|release| release.tag_name.is_empty() || release.assets.len() > 100) {
                 return Err(LauncherError::Validation("Invalid release source snapshot".into()));
             }
         }
     }
     validate_release(&document.games.cs2, true)?;
-    if document.games.csgo.software == "v2" {
-        validate_release(&document.games.csgo, true)?;
-    }
+    validate_release(&document.games.csgo, true)?;
     Ok(())
 }
 fn valid_hash(value: &str) -> bool { value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) }
@@ -90,7 +88,16 @@ pub async fn load() -> ChannelStatus {
             |document| validate(document).is_ok(),
         ).await?;
         if let (Ok(cloud), Ok(bytes)) = (theme::nl_cloud_path(), serde_json::to_vec(&document)) {
-            let _ = state::atomic_write(&cloud.join("launcher-channel-cache.json"), &bytes).await;
+            // IPC serializes the status as `csgo`; persisted source documents
+            // keep the dedicated key so a restart cannot revive the old entry.
+            if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(games) = value.get_mut("games").and_then(serde_json::Value::as_object_mut) {
+                    if let Some(status) = games.remove("csgo") { games.insert("csgo_neverlose".into(), status); }
+                }
+                if let Ok(bytes) = serde_json::to_vec(&value) {
+                    let _ = state::atomic_write(&cloud.join("launcher-channel-cache.json"), &bytes).await;
+                }
+            }
         }
         Ok::<_, LauncherError>(document)
     }.await;
@@ -154,18 +161,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn csgo_channel_only_overrides_gamesense() {
-        let mut release = Release::default();
-        assert!(!release.applies_to_csgo("v1"));
-        release.download_url = "https://example.invalid/payload.dll".into();
-        assert!(!release.applies_to_csgo("v1"));
-        release.software = "v1".into();
-        assert!(!release.applies_to_csgo("v1"));
-        assert!(!release.applies_to_csgo("v2"));
-        release.software = "v2".into();
-        assert!(!release.applies_to_csgo("v1"));
-        assert!(release.applies_to_csgo("v2"));
+    fn retired_mixed_entry_cannot_override_neverlose_status() {
+        let document: Document = serde_json::from_str(r#"{"schema_version":1,"games":{"csgo":{"outdated":true,"download_url":"https://example.invalid/old.dll"}}}"#).unwrap();
+        assert!(!document.games.csgo.outdated);
+        assert!(document.games.csgo.download_url.is_empty());
+        let document: Document = serde_json::from_str(r#"{"schema_version":1,"games":{"csgo_neverlose":{"outdated":true}}}"#).unwrap();
+        assert!(document.games.csgo.outdated);
+        assert!(validate(&document).is_ok());
     }
+
     #[test]
     fn channel_rejects_bad_urls_versions_and_integrity() {
         let mut release = Release { version: "1.2".into(), download_url: "https://github.com/example/files/releases/download/v1.2/a.dll".into(), size: 4, sha256: format!("{:x}", Sha256::digest(b"good")), ..Default::default() };
